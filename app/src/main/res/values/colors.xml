@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cz_primary">#38BDF8</color>
+    <color name="cz_primary_dark">#0284C7</color>
+    <color name="cz_accent">#F59E0B</color>
+    <color name="cz_danger">#EF4444</color>
+    <color name="cz_bg_dark">#0B0F19</color>
+    <color name="cz_surface_dark">#131B2E</color>
+    <color name="cz_surface_elevated">#1E293B</color>
+    <color name="cz_text_primary">#F8FAFC</color>
+    <color name="cz_text_secondary">#94A3B8</color>
+    <color name="cz_hud_scrim">#99000000</color>
+    <color name="cz_marker_skip">#FACC15</color>
+    <color name="cz_marker_mute">#FB923C</color>
+    <color name="cz_marker_blur">#A78BFA</color>
+</resources>

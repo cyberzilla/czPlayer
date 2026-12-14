@@ -1,0 +1,391 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/playerRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black"
+    android:keepScreenOn="true">
+
+    <TextureView
+        android:id="@+id/videoTexture"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
+    <!-- Veil / label indikator saat zona BLUR aktif -->
+    <FrameLayout
+        android:id="@+id/blurVeilOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#4D050810"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvBlurMessage"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_hud_pill"
+            android:gravity="center"
+            android:paddingHorizontal="18dp"
+            android:paddingVertical="10dp"
+            android:text="Sensor Blur Aktif"
+            android:textColor="@color/cz_text_primary"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+    </FrameLayout>
+
+    <!-- Blackout transition curtain anti-frame-flash saat auto-skip -->
+    <View
+        android:id="@+id/blackoutCurtain"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:visibility="gone" />
+
+    <!-- Custom Touch Gesture Layer -->
+    <com.czplayer.ui.gesture.MxGestureOverlayView
+        android:id="@+id/gestureOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Center Gesture Indicator (Brightness / Volume+Boost / Seek Delta) -->
+    <LinearLayout
+        android:id="@+id/centerHudCard"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/bg_hud_pill"
+        android:gravity="center"
+        android:minWidth="140dp"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingVertical="14dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvCenterHudTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="@color/cz_primary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvCenterHudValue"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="@color/cz_text_primary"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Kid Lock hint -->
+    <TextView
+        android:id="@+id/tvKidLockHint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/bg_hud_pill"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="8dp"
+        android:text="@string/kid_lock_hint"
+        android:textColor="@color/cz_text_primary"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <!-- Unlock button for Standard Lock -->
+    <ImageButton
+        android:id="@+id/btnUnlockCorner"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|start"
+        android:layout_margin="16dp"
+        android:background="@drawable/bg_hud_pill"
+        android:contentDescription="Buka Kunci"
+        android:padding="10dp"
+        android:src="@drawable/ic_lock"
+        android:visibility="gone"
+        app:tint="@color/cz_text_primary" />
+
+    <!-- Floating Rotation Suggestion when phone tilted & system auto-rotate is off -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnSuggestRotate"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_marginStart="20dp"
+        android:layout_marginBottom="96dp"
+        android:text="Putar Layar"
+        android:textSize="12sp"
+        android:visibility="gone"
+        app:backgroundTint="@color/cz_surface_elevated"
+        app:cornerRadius="20dp"
+        app:icon="@drawable/ic_rotate" />
+
+    <!-- Convenience Mode Floating Prompt / Undo Pills -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="96dp"
+        android:orientation="vertical">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSkipPrompt"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/skip_prompt"
+            android:visibility="gone"
+            app:backgroundTint="@color/cz_accent"
+            app:cornerRadius="20dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnUndoSkip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/undo_skip"
+            android:visibility="gone"
+            app:backgroundTint="@color/cz_surface_elevated"
+            app:cornerRadius="20dp" />
+    </LinearLayout>
+
+    <!-- Top HUD -->
+    <LinearLayout
+        android:id="@+id/topHud"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:background="@color/cz_hud_scrim"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="8dp">
+
+        <ImageButton
+            android:id="@+id/btnBack"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Kembali"
+            android:src="@drawable/ic_back"
+            app:tint="@color/cz_text_primary" />
+
+        <TextView
+            android:id="@+id/tvVideoTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="8dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="@color/cz_text_primary"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnAutoSkipPill"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginHorizontal="4dp"
+            android:background="@drawable/bg_hud_pill"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="PBF: 0"
+            android:textColor="@color/cz_accent"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnDecoder"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginHorizontal="4dp"
+            android:background="@drawable/bg_hud_pill"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="HW"
+            android:textColor="@color/cz_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/btnAudioTrack"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Trek Audio"
+            android:src="@drawable/ic_audio"
+            app:tint="@color/cz_text_primary" />
+
+        <ImageButton
+            android:id="@+id/btnSubtitle"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Subtitle"
+            android:src="@drawable/ic_subtitles"
+            app:tint="@color/cz_text_primary" />
+
+        <ImageButton
+            android:id="@+id/btnEqualizer"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Equalizer"
+            android:src="@drawable/ic_equalizer"
+            app:tint="@color/cz_text_primary" />
+
+        <ImageButton
+            android:id="@+id/btnPbfEditor"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Editor PBF"
+            android:src="@drawable/ic_edit"
+            app:tint="@color/cz_text_primary" />
+
+        <ImageButton
+            android:id="@+id/btnMore"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Lainnya"
+            android:src="@drawable/ic_more"
+            app:tint="@color/cz_text_primary" />
+    </LinearLayout>
+
+    <!-- Bottom HUD -->
+    <LinearLayout
+        android:id="@+id/bottomHud"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@color/cz_hud_scrim"
+        android:orientation="vertical"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="8dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvCurrentTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="52dp"
+                android:text="00:00"
+                android:textColor="@color/cz_text_primary"
+                android:textSize="12sp" />
+
+            <com.czplayer.ui.player.SkipMarkerSeekBar
+                android:id="@+id/seekBar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="10000"
+                android:progressTint="@color/cz_primary"
+                android:thumbTint="@color/cz_primary" />
+
+            <TextView
+                android:id="@+id/tvTotalTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:minWidth="52dp"
+                android:text="00:00"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btnLock"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Kunci Layar"
+                android:src="@drawable/ic_lock"
+                app:tint="@color/cz_text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnRotate"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Rotasi"
+                android:src="@drawable/ic_rotate"
+                app:tint="@color/cz_text_primary" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <ImageButton
+                android:id="@+id/btnPrev"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Sebelumnya"
+                android:src="@drawable/ic_skip_prev"
+                app:tint="@color/cz_text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnPlayPause"
+                android:layout_width="52dp"
+                android:layout_height="52dp"
+                android:layout_marginHorizontal="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Putar / Jeda"
+                android:src="@drawable/ic_play"
+                app:tint="@color/cz_primary" />
+
+            <ImageButton
+                android:id="@+id/btnNext"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Berikutnya"
+                android:src="@drawable/ic_skip_next"
+                app:tint="@color/cz_text_primary" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <ImageButton
+                android:id="@+id/btnAspect"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Rasio Aspek"
+                android:src="@drawable/ic_aspect"
+                app:tint="@color/cz_text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnPip"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Picture-in-Picture"
+                android:src="@drawable/ic_pip"
+                app:tint="@color/cz_text_primary" />
+        </LinearLayout>
+    </LinearLayout>
+
+</FrameLayout>

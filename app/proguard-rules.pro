@@ -1,0 +1,3 @@
+-keep class dev.jdtech.mpv.** { *; }
+-dontwarn dev.jdtech.mpv.**
+-keep class com.czplayer.** { *; }
