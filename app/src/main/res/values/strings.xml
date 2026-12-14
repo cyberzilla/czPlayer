@@ -6,8 +6,6 @@
     <string name="badge_sub">SUB</string>
     <string name="grant_all_files_title">Izin Akses File Penuh</string>
     <string name="grant_all_files_desc">Diperlukan agar czPlayer dapat membaca dan menyimpan file .pbf, .srt, dan .ass langsung di folder video.</string>
-    <string name="strict_mode_active">Strict Mode Aktif</string>
-    <string name="convenience_mode_active">Convenience Mode</string>
     <string name="kid_lock_hint">Kid Lock Aktif — ketuk 4 sudut searah jarum jam untuk membuka</string>
     <string name="skip_prompt">Lewati Segmen</string>
     <string name="undo_skip">Undo (3d)</string>

@@ -63,6 +63,7 @@ import com.czplayer.core.security.SafeThumbnailHelper
 import com.czplayer.core.subtitle.SubtitleCharsetDetector
 import com.czplayer.core.subtitle.SubtitleSuppressor
 import com.czplayer.data.local.VideoHistoryEntity
+import com.czplayer.data.repository.ExternalSubtitleFile
 import com.czplayer.data.repository.PbfStorageRepository
 import com.czplayer.data.repository.PbfStorageSource
 import com.czplayer.data.repository.VideoLibraryRepository
@@ -77,13 +78,20 @@ import com.czplayer.ui.gesture.MxGestureListener
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import javax.inject.Inject
+import kotlin.math.roundToInt
 
 @AndroidEntryPoint
 class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, PbfEditorHost {
@@ -115,14 +123,23 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private var currentSkipZones: List<SkipZone> = emptyList()
     private var selectedSubtitleCharset: String = "AUTO"
     private var activeExternalSubPath: String? = null
+    private var siblingSubFiles: List<ExternalSubtitleFile> = emptyList()
+    private var manualSubUri: Uri? = null
 
     private var isHudVisible = true
     private var isSeekingUser = false
     private var seekStartPositionMs = 0L
+    private var loadMediaJob: Job? = null
     private var hudAutoHideJob: Job? = null
     private var centerHudHideJob: Job? = null
     private var volumeAccumulator = -1f
     private var localBrightness = -1f
+    private var pendingSubPosPercent: Float? = null
+    private var pendingSubStyleSave = false
+    private var hasIncrementedPlayCountForVideo = false
+    private var lastMarkerZones: List<SkipZone>? = null
+    private var lastMarkerDurationMs: Long = -1L
+    private var lastMarkerShow: Boolean? = null
     private var rotationCycleCount = 0 // 0=Auto, 1=Opposite, 2=Original
     private var startedRotateFromLandscape = false
     private var hasAppliedInitialVideoOrientation = false
@@ -133,6 +150,9 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private var videoSurface: Surface? = null
     private var backgroundPlayEnabled = false
     private var notchFillEnabled = true
+
+    private val historyWriteMutex = Mutex()
+    private val historyWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val attachPbfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -215,6 +235,11 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         parseIntentAndLoad(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        orientationListener?.takeIf { it.canDetectOrientation() }?.enable()
+    }
+
     override fun onPause() {
         super.onPause()
         saveCurrentHistory()
@@ -223,12 +248,24 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        orientationListener?.disable()
+        if (!isInPictureInPictureMode && !backgroundPlayEnabled && !isChangingConfigurations) {
+            engine.pause()
+        }
+    }
+
     override fun onDestroy() {
+        loadMediaJob?.cancel()
         orientationListener?.disable()
         suggestRotateJob?.cancel()
         runCatching { unregisterReceiver(pipReceiver) }
         controllerFuture?.let { MediaController.releaseFuture(it) }
         saveCurrentHistory()
+        if (!isChangingConfigurations && !backgroundPlayEnabled) {
+            stopService(Intent(this, PlayerService::class.java))
+        }
         super.onDestroy()
     }
 
@@ -251,7 +288,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             binding.tvKidLockHint.isVisible = false
         } else {
             binding.gestureOverlay.isVisible = true
-            setHudVisible(true)
+            applyLockMode(binding.gestureOverlay.lockMode)
         }
     }
 
@@ -330,7 +367,10 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         }
     }
 
-    override fun onEditorPreviewZone(zone: SkipZone) {
+    override fun onEditorPreviewZone(zone: SkipZone, workingZones: List<SkipZone>) {
+        currentSkipZones = workingZones
+        autoSkipController.configure(workingZones, pinManager.loadAutoSkipSettings())
+        updateAutoSkipPillUi()
         val previewStart = (zone.startMs - 2_000L).coerceAtLeast(0L)
         engine.seekTo(previewStart, isUserGesture = false, exact = true)
         engine.play()
@@ -345,7 +385,14 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     // --- Initialization & Media Loading ---
 
     private fun parseIntentAndLoad(intent: Intent) {
-        val rawUriStr = intent.getStringExtra(EXTRA_VIDEO_URI) ?: intent.dataString ?: return
+        val rawUriStr = intent.getStringExtra(EXTRA_VIDEO_URI) ?: intent.dataString
+        if (rawUriStr == null) {
+            val (activeUri, activePath, activeTitle) = engine.getActiveMediaInfo()
+            if (activeUri != null) {
+                reattachActiveSession(activeUri, activePath, activeTitle)
+            }
+            return
+        }
         val uri = Uri.parse(rawUriStr)
         val filePath = intent.getStringExtra(EXTRA_FILE_PATH)
         val nameExtra = intent.getStringExtra(EXTRA_DISPLAY_NAME)
@@ -359,26 +406,66 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         loadVideoItem(uri, filePath, nameExtra, startPosMs)
     }
 
-    private fun loadVideoItem(uri: Uri, filePath: String?, displayNameExtra: String?, startPosMs: Long) {
+    private fun reattachActiveSession(uri: Uri, filePath: String?, title: String?) {
         currentUri = uri
         currentFilePath = filePath
-        hasAppliedInitialVideoOrientation = false
-        val (queriedName, queriedSize) = pbfStorageRepository.queryDisplayNameAndSize(uri)
-        currentDisplayName = displayNameExtra?.takeIf { it.isNotBlank() } ?: queriedName
-        currentFileSizeBytes = queriedSize
+        backgroundPlayEnabled = engine.backgroundPlayEnabled
+        currentDisplayName = title?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "Video"
         binding.tvVideoTitle.text = currentDisplayName
-
-        // Notify MediaSessionService metadata
-        startService(
-            Intent(this, PlayerService::class.java).apply {
-                action = PlayerService.ACTION_SET_METADATA
-                putExtra(PlayerService.EXTRA_TITLE, currentDisplayName)
-                putExtra(PlayerService.EXTRA_BACKGROUND_PLAY, backgroundPlayEnabled)
-            }
-        )
+        currentSkipZones = autoSkipController.getAllZones()
+        updateAutoSkipPillUi()
 
         lifecycleScope.launch {
-            val (history, folderConfig, loadedPbf) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val loadedPbf = withContext(Dispatchers.IO) {
+                val (_, size) = pbfStorageRepository.queryDisplayNameAndSize(uri)
+                currentFileSizeBytes = size
+                pbfStorageRepository.loadForVideo(uri, filePath, currentDisplayName, size)
+            }
+            if (loadedPbf != null) {
+                currentPbfDocument = loadedPbf.document
+                currentPbfSource = loadedPbf.source
+            }
+        }
+    }
+
+    private fun loadVideoItem(uri: Uri, filePath: String?, displayNameExtra: String?, startPosMs: Long) {
+        loadMediaJob?.cancel()
+        currentUri = uri
+        currentFilePath = filePath
+        activeExternalSubPath = null
+        siblingSubFiles = emptyList()
+        manualSubUri = null
+        hasIncrementedPlayCountForVideo = false
+        hasAppliedInitialVideoOrientation = false
+        lastMarkerZones = null
+        lastMarkerDurationMs = -1L
+        lastMarkerShow = null
+
+        val initialName = displayNameExtra?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment
+            ?: "Video"
+        currentDisplayName = initialName
+        binding.tvVideoTitle.text = initialName
+
+        loadMediaJob = lifecycleScope.launch {
+            val (queriedName, queriedSize) = withContext(Dispatchers.IO) {
+                pbfStorageRepository.queryDisplayNameAndSize(uri)
+            }
+            val resolvedName = displayNameExtra?.takeIf { it.isNotBlank() } ?: queriedName
+            currentDisplayName = resolvedName
+            currentFileSizeBytes = queriedSize
+            binding.tvVideoTitle.text = resolvedName
+            engine.setDisplayTitle(resolvedName)
+
+            startService(
+                Intent(this@PlayerActivity, PlayerService::class.java).apply {
+                    action = PlayerService.ACTION_SET_METADATA
+                    putExtra(PlayerService.EXTRA_TITLE, resolvedName)
+                    putExtra(PlayerService.EXTRA_BACKGROUND_PLAY, backgroundPlayEnabled)
+                }
+            )
+
+            val (history, folderConfig, loadedPbf) = withContext(Dispatchers.IO) {
                 val h = videoLibraryRepository.getHistory(uri.toString())
                 val fc = filePath?.let { p ->
                     val slash = p.lastIndexOf('/')
@@ -387,8 +474,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                 val pbf = pbfStorageRepository.loadForVideo(
                     videoUri = uri,
                     filePath = filePath,
-                    displayName = currentDisplayName,
-                    sizeBytes = currentFileSizeBytes
+                    displayName = resolvedName,
+                    sizeBytes = queriedSize
                 )
                 Triple(h, fc, pbf)
             }
@@ -424,15 +511,20 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             history?.let { h ->
                 engine.setPlaybackSpeed(h.playbackSpeed)
                 engine.setSubtitleDelayMs(h.subtitleDelayMs)
+                runCatching { AspectRatioMode.valueOf(h.aspectRatioMode) }.getOrNull()?.let { aspect ->
+                    engine.setAspectRatioMode(aspect)
+                }
             }
 
             // Load and attach external subtitles asynchronously on IO
-            launch(kotlinx.coroutines.Dispatchers.IO) {
-                val siblingSubs = videoLibraryRepository.findSiblingSubtitles(filePath, currentDisplayName)
+            launch(Dispatchers.IO) {
+                val siblingSubs = videoLibraryRepository.findSiblingSubtitles(filePath, resolvedName)
+                siblingSubFiles = siblingSubs
                 siblingSubs.forEachIndexed { idx, sub ->
-                    normalizeExternalSubtitleToCache(File(sub.pathOrUri), sub.extension)?.let { subPath ->
-                        engine.addExternalSubtitle(subPath, select = (idx == 0))
-                    }
+                    normalizeExternalSubtitleToCache(File(sub.pathOrUri), sub.extension, selectCues = (idx == 0))
+                        ?.let { subPath ->
+                            engine.addExternalSubtitle(subPath, select = (idx == 0))
+                        }
                 }
             }
         }
@@ -452,14 +544,19 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         engine.refreshAutoSkipCheckNow()
     }
 
-    private fun normalizeExternalSubtitleToCache(file: File, ext: String): String? {
+    private fun normalizeExternalSubtitleToCache(
+        file: File,
+        ext: String,
+        selectCues: Boolean = (activeExternalSubPath == null)
+    ): String? {
         if (!file.canRead()) return null
         return runCatching {
             val text = SubtitleCharsetDetector.readSubtitleText(file, selectedSubtitleCharset)
-            if (activeExternalSubPath == null) {
+            if (selectCues) {
                 engine.setExternalSubtitleCues(SubtitleSuppressor.parseCues(text, ext))
             }
-            val cached = File(cacheDir, "sub_utf8_${file.name}")
+            val safeCharset = selectedSubtitleCharset.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val cached = File(cacheDir, "sub_utf8_${file.absolutePath.hashCode()}_${safeCharset}_${file.name}")
             FileOutputStream(cached).use { it.write(text.toByteArray(Charsets.UTF_8)) }
             activeExternalSubPath = cached.absolutePath
             cached.absolutePath
@@ -467,17 +564,46 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     }
 
     private suspend fun loadExternalSubtitleUri(uri: Uri) {
-        val (name, _) = pbfStorageRepository.queryDisplayNameAndSize(uri)
+        val (name, _) = withContext(Dispatchers.IO) {
+            pbfStorageRepository.queryDisplayNameAndSize(uri)
+        }
         val ext = name.substringAfterLast('.', "srt")
-        val text = contentResolver.openInputStream(uri)?.use {
-            SubtitleCharsetDetector.readSubtitleText(it, selectedSubtitleCharset)
+        val text = withContext(Dispatchers.IO) {
+            contentResolver.openInputStream(uri)?.use {
+                SubtitleCharsetDetector.readSubtitleText(it, selectedSubtitleCharset)
+            }
         } ?: return
+        manualSubUri = uri
         engine.setExternalSubtitleCues(SubtitleSuppressor.parseCues(text, ext))
         val cached = File(cacheDir, "sub_manual_${System.currentTimeMillis()}.$ext")
-        FileOutputStream(cached).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        withContext(Dispatchers.IO) {
+            FileOutputStream(cached).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        }
         activeExternalSubPath = cached.absolutePath
         engine.addExternalSubtitle(cached.absolutePath, select = true)
         Toast.makeText(this, "Subtitle dimuat: $name", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun reloadExternalSubtitlesForCharset() {
+        val manual = manualSubUri
+        if (manual != null) {
+            lifecycleScope.launch { loadExternalSubtitleUri(manual) }
+            return
+        }
+        val siblings = siblingSubFiles
+        if (siblings.isEmpty()) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            activeExternalSubPath = null
+            val updatedPaths = siblings.mapIndexedNotNull { idx, sub ->
+                normalizeExternalSubtitleToCache(File(sub.pathOrUri), sub.extension, selectCues = (idx == 0))
+            }
+            if (updatedPaths.isNotEmpty()) {
+                engine.clearExternalSubtitlesAndReload(updatedPaths)
+                updatedPaths.forEachIndexed { idx, path ->
+                    engine.addExternalSubtitle(path, select = (idx == 0))
+                }
+            }
+        }
     }
 
     // --- UI Setup & Controls ---
@@ -509,6 +635,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         binding.btnSuggestRotate.setOnClickListener {
             val targetLandscape = suggestedTargetLandscape ?: return@setOnClickListener
             binding.btnSuggestRotate.isVisible = false
+            startedRotateFromLandscape =
+                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             rotationCycleCount = 1
             requestedOrientation = if (targetLandscape) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -677,9 +805,12 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                 if (volumeAccumulator < 0f) {
                     val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                     val curBoost = engine.state.value.boostVolumePercent
-                    volumeAccumulator = if (curBoost > 100) {
+                    volumeAccumulator = if (curBoost > 100 && curVol >= maxVol) {
                         1f + (curBoost - 100) / 100f
                     } else {
+                        if (curBoost > 100 && curVol < maxVol) {
+                            engine.setBoostVolumePercent(100)
+                        }
                         curVol.toFloat() / maxVol.toFloat()
                     }
                 }
@@ -726,24 +857,32 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
 
             override fun onSubtitleVerticalDrag(deltaPercent: Float) {
                 val style = engine.state.value.subtitleStyle
-                val newPos = (style.bottomPosPercent + deltaPercent).toInt().coerceIn(5, 145)
-                val updated = style.copy(bottomPosPercent = newPos)
-                engine.setSubtitleStyle(updated)
-                pinManager.saveSubtitleStyle(updated)
+                val base = pendingSubPosPercent ?: style.bottomPosPercent.toFloat()
+                val nextFloat = (base + deltaPercent).coerceIn(5f, 145f)
+                pendingSubPosPercent = nextFloat
+                val newPos = nextFloat.roundToInt().coerceIn(5, 145)
+                if (newPos != style.bottomPosPercent) {
+                    engine.setSubtitleStyle(style.copy(bottomPosPercent = newPos))
+                }
+                pendingSubStyleSave = true
                 showCenterHud("Posisi Subtitle", "$newPos%")
             }
 
             override fun onSubtitlePinchScale(scaleFactor: Float) {
                 val style = engine.state.value.subtitleStyle
                 val newScale = (style.fontSizeScale * scaleFactor).coerceIn(0.4f, 3.0f)
-                val updated = style.copy(fontSizeScale = newScale)
-                engine.setSubtitleStyle(updated)
-                pinManager.saveSubtitleStyle(updated)
+                engine.setSubtitleStyle(style.copy(fontSizeScale = newScale))
+                pendingSubStyleSave = true
                 showCenterHud("Ukuran Subtitle", "${(newScale * 100).toInt()}%")
             }
 
             override fun onGestureEnd() {
                 volumeAccumulator = -1f
+                pendingSubPosPercent = null
+                if (pendingSubStyleSave) {
+                    pendingSubStyleSave = false
+                    pinManager.saveSubtitleStyle(engine.state.value.subtitleStyle)
+                }
                 hideCenterHudSoon()
             }
 
@@ -796,11 +935,19 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                             binding.seekBar.progress = progress.coerceIn(0, SkipMarkerSeekBar.SEEK_BAR_MAX)
                         }
 
-                        binding.seekBar.setSkipMarkers(
-                            zones = autoSkipController.getActiveZones(),
-                            durationMs = state.durationMs,
-                            show = autoSkipController.shouldShowSeekbarMarkers()
-                        )
+                        val activeZones = autoSkipController.getActiveZones()
+                        val showMarkers = autoSkipController.shouldShowSeekbarMarkers()
+                        if (activeZones != lastMarkerZones || state.durationMs != lastMarkerDurationMs || showMarkers != lastMarkerShow) {
+                            lastMarkerZones = activeZones
+                            lastMarkerDurationMs = state.durationMs
+                            lastMarkerShow = showMarkers
+                            binding.seekBar.setSkipMarkers(
+                                zones = activeZones,
+                                durationMs = state.durationMs,
+                                show = showMarkers
+                            )
+                            updateAutoSkipPillUi()
+                        }
 
                         binding.blackoutCurtain.isVisible = state.zoneOverlay.isCurtainActive
 
@@ -808,7 +955,6 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                         applyLiveVideoBlur(showBlur)
                         binding.blurVeilOverlay.isVisible = showBlur
 
-                        updateAutoSkipPillUi()
                         maybeApplyInitialVideoOrientation(state.videoWidth, state.videoHeight)
 
                         binding.btnSkipPrompt.isVisible = state.zoneOverlay.activePromptZone != null
@@ -929,6 +1075,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             .setTitle("Pilih Encoding Subtitle")
             .setItems(list.map { it.second }.toTypedArray()) { _, which ->
                 selectedSubtitleCharset = list[which].first
+                reloadExternalSubtitlesForCharset()
                 Toast.makeText(this, "Encoding: ${list[which].second}", Toast.LENGTH_SHORT).show()
             }
             .show()
@@ -1093,7 +1240,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                         val freqStr = if (freq >= 1000) "${freq / 1000}kHz" else "${freq}Hz"
                         label.text = "$freqStr: ${"%.1f".format(db)} dB"
                         if (fromUser) {
-                            engine.setEqualizer(eqBinding.switchEqEnable.isChecked, workingBands)
+                            engine.setEqualizer(eqBinding.switchEqEnable.isChecked, workingBands.toList())
                         }
                     }
                     override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -1106,7 +1253,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         }
 
         eqBinding.switchEqEnable.setOnCheckedChangeListener { _, checked ->
-            engine.setEqualizer(checked, workingBands)
+            engine.setEqualizer(checked, workingBands.toList())
         }
 
         eqBinding.spinnerEqPreset.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1121,7 +1268,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                     workingBands[idx] = db
                     bandSeekBars[idx].progress = (db + 12f).toInt().coerceIn(0, 24)
                 }
-                engine.setEqualizer(eqBinding.switchEqEnable.isChecked, workingBands)
+                engine.setEqualizer(eqBinding.switchEqEnable.isChecked, workingBands.toList())
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
@@ -1175,9 +1322,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                     currentSkipZones = SkipZoneResolver.resolve(doc, rangeMode = settings.rangeMode, videoDurationMs = engine.state.value.durationMs)
                 }
                 autoSkipController.configure(currentSkipZones, settings)
-            updateAutoSkipPillUi()
-                engine.refreshAutoSkipCheckNow()
                 updateAutoSkipPillUi()
+                engine.refreshAutoSkipCheckNow()
             }
             .setNegativeButton("Tutup", null)
             .show()
@@ -1272,7 +1418,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                     }
                 }
             }
-        }.also { if (it.canDetectOrientation()) it.enable() }
+        }
     }
 
     private fun showMoreMenu() {
@@ -1445,28 +1591,37 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private fun saveCurrentHistory() {
         val uri = currentUri ?: return
         val s = engine.state.value
+        val displayName = currentDisplayName
         val folderPath = currentFilePath?.let { File(it).parent } ?: ""
-        val appContextScope = kotlinx.coroutines.CoroutineScope(
-            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
-        )
-        appContextScope.launch {
-            val existing = videoLibraryRepository.getHistory(uri.toString())
-            videoLibraryRepository.savePlaybackState(
-                VideoHistoryEntity(
-                    uriString = uri.toString(),
-                    displayName = currentDisplayName,
-                    folderPath = folderPath,
-                    durationMs = s.durationMs,
-                    lastPositionMs = s.positionMs,
-                    decoderMode = s.decoderMode.name,
-                    playbackSpeed = s.playbackSpeed,
-                    subtitleDelayMs = s.subtitleDelayMs,
-                    subtitleCharset = selectedSubtitleCharset,
-                    aspectRatioMode = s.aspectRatioMode.name,
-                    lastPlayedAtMs = System.currentTimeMillis(),
-                    playCount = (existing?.playCount ?: 0) + 1
+        val charset = selectedSubtitleCharset
+        val shouldIncrementCount = !hasIncrementedPlayCountForVideo
+        hasIncrementedPlayCountForVideo = true
+
+        historyWriteScope.launch {
+            historyWriteMutex.withLock {
+                val existing = videoLibraryRepository.getHistory(uri.toString())
+                val nextCount = if (shouldIncrementCount) {
+                    (existing?.playCount ?: 0) + 1
+                } else {
+                    existing?.playCount ?: 1
+                }
+                videoLibraryRepository.savePlaybackState(
+                    VideoHistoryEntity(
+                        uriString = uri.toString(),
+                        displayName = displayName,
+                        folderPath = folderPath,
+                        durationMs = s.durationMs,
+                        lastPositionMs = s.positionMs,
+                        decoderMode = s.decoderMode.name,
+                        playbackSpeed = s.playbackSpeed,
+                        subtitleDelayMs = s.subtitleDelayMs,
+                        subtitleCharset = charset,
+                        aspectRatioMode = s.aspectRatioMode.name,
+                        lastPlayedAtMs = System.currentTimeMillis(),
+                        playCount = nextCount
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -1478,7 +1633,9 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private fun enterPipModeSafely() {
         val s = engine.state.value
         val aspect = if (s.videoWidth > 0 && s.videoHeight > 0) {
-            Rational(s.videoWidth, s.videoHeight)
+            val rawRatio = s.videoWidth.toDouble() / s.videoHeight.toDouble()
+            val clampedRatio = rawRatio.coerceIn(0.42, 2.38)
+            Rational((clampedRatio * 1000.0).roundToInt(), 1000)
         } else {
             Rational(16, 9)
         }

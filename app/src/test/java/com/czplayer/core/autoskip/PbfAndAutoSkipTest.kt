@@ -234,4 +234,39 @@ class PbfAndAutoSkipTest {
         assertTrue(cmd is SkipCommand.SeekTo)
         assertEquals(6_917_513L, (cmd as SkipCommand.SeekTo).targetMs)
     }
+
+    @Test
+    fun `normalizeZones resolves 3-way nested overlaps in sorted non-overlapping order`() {
+        val zones = listOf(
+            SkipZone(id = "m", startMs = 10_000L, endMs = 30_000L, action = SkipAction.MUTE, label = "M"),
+            SkipZone(id = "s", startMs = 12_000L, endMs = 18_000L, action = SkipAction.SKIP, label = "S"),
+            SkipZone(id = "b", startMs = 14_000L, endMs = 20_000L, action = SkipAction.BLUR, label = "B")
+        )
+        val normalized = SkipZoneResolver.normalizeZones(zones)
+        assertEquals(4, normalized.size)
+        assertEquals(Triple(10_000L, 12_000L, SkipAction.MUTE), Triple(normalized[0].startMs, normalized[0].endMs, normalized[0].action))
+        assertEquals(Triple(12_000L, 18_000L, SkipAction.SKIP), Triple(normalized[1].startMs, normalized[1].endMs, normalized[1].action))
+        assertEquals(Triple(18_000L, 20_000L, SkipAction.BLUR), Triple(normalized[2].startMs, normalized[2].endMs, normalized[2].action))
+        assertEquals(Triple(20_000L, 30_000L, SkipAction.MUTE), Triple(normalized[3].startMs, normalized[3].endMs, normalized[3].action))
+    }
+
+    @Test
+    fun `PbfWriter roundtrip preserves MUTE and BLUR zones even with keywords in label and non-skip bookmarks like Weekend`() {
+        val originalText = "[Bookmark]\r\n0=5000*Weekend Trip*AA\r\n"
+        val originalDoc = PbfParser.parse(originalText.toByteArray(StandardCharsets.UTF_8))
+        val zones = listOf(
+            SkipZone(id = "b1", startMs = 20_000L, endMs = 30_000L, action = SkipAction.BLUR, label = "Bad End mute"),
+            SkipZone(id = "m1", startMs = 40_000L, endMs = 50_000L, action = SkipAction.MUTE, label = "Stop talking")
+        )
+        val outBytes = PbfWriter.serializeToBytes(PbfWriter.buildUpdatedDocument(originalDoc, zones))
+        val reparsed = PbfParser.parse(outBytes)
+        assertTrue(reparsed.bookmarks.any { it.rawTitle == "Weekend Trip" && !it.isSkipControl })
+
+        val resolved = SkipZoneResolver.resolve(reparsed)
+        assertEquals(2, resolved.size)
+        assertEquals(SkipAction.BLUR, resolved[0].action)
+        assertEquals("Bad End mute", resolved[0].label)
+        assertEquals(SkipAction.MUTE, resolved[1].action)
+        assertEquals("Stop talking", resolved[1].label)
+    }
 }

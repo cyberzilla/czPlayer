@@ -32,7 +32,7 @@ interface PbfEditorHost {
     fun getEditorZones(): List<SkipZone>
     fun getEditorSourceDescription(): String
     fun onEditorSaveZones(updatedZones: List<SkipZone>)
-    fun onEditorPreviewZone(zone: SkipZone)
+    fun onEditorPreviewZone(zone: SkipZone, workingZones: List<SkipZone>)
     fun onEditorExportPbf(updatedZones: List<SkipZone>)
 }
 
@@ -90,7 +90,8 @@ class PbfEditorBottomSheet : BottomSheetDialogFragment() {
             onNudgeStart = { zone, deltaMs ->
                 val idx = workingZones.indexOfFirst { it.id == zone.id }
                 if (idx >= 0) {
-                    val newStart = (zone.startMs + deltaMs).coerceIn(0L, zone.endMs - 200L)
+                    val maxStart = (zone.endMs - 200L).coerceAtLeast(0L)
+                    val newStart = (zone.startMs + deltaMs).coerceIn(0L, maxStart)
                     workingZones[idx] = zone.copy(startMs = newStart)
                     refreshList()
                 }
@@ -104,7 +105,8 @@ class PbfEditorBottomSheet : BottomSheetDialogFragment() {
                 }
             },
             onPreview = { zone ->
-                editorHost.onEditorPreviewZone(zone)
+                val normalized = SkipZoneResolver.normalizeZones(workingZones, Long.MAX_VALUE)
+                editorHost.onEditorPreviewZone(zone, normalized)
                 dismissAllowingStateLoss()
             },
             onDelete = { zone ->

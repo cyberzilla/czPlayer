@@ -12,6 +12,22 @@ object SkipZoneResolver {
         """\[(\d{1,2}):(\d{2})\]|\+(\d{1,2}):(\d{2})\b"""
     )
 
+    private val BRACKET_START_PREFIX_REGEX = Regex(
+        """^\[(?:skip|mute|blur|black)\]\s*start(?:\s+|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BRACKET_END_REGEX = Regex(
+        """\[/(?:skip|mute|blur|black)\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PHRASE_END_KEYWORDS = listOf(
+        "skip end", "mute end", "blur end", "blackout end", "sensor end"
+    )
+    private val PHRASE_START_KEYWORDS = listOf(
+        "skip start", "mute start", "blur start", "blackout start", "sensor start"
+    )
+    private val BRACKET_START_TAGS = listOf("[skip]", "[mute]", "[blur]", "[black]")
+
     private val END_KEYWORDS = listOf(
         "[/skip]", "[/mute]", "[/blur]", "[/black]",
         "skip end", "mute end", "blur end", "blackout end",
@@ -29,7 +45,7 @@ object SkipZoneResolver {
         val lower = rawTitle.trim().lowercase()
         if (lower.isEmpty()) return false
         if (extractExplicitDurationMs(rawTitle) != null) return true
-        return END_KEYWORDS.any { lower.contains(it) } ||
+        return END_KEYWORDS.any { containsKeywordToken(lower, it) } ||
             START_KEYWORDS.any { containsKeywordToken(lower, it) }
     }
 
@@ -146,52 +162,70 @@ object SkipZoneResolver {
                 if (clampedEnd <= clampedStart) null
                 else zone.copy(startMs = clampedStart, endMs = clampedEnd)
             }
-            .sortedWith(compareBy<SkipZone> { it.startMs }.thenByDescending { SkipAction.priority(it.action) }.thenBy { it.endMs })
+            .sortedWith(
+                compareBy<SkipZone> { it.startMs }
+                    .thenByDescending { SkipAction.priority(it.action) }
+                    .thenBy { it.endMs }
+            )
 
         if (valid.isEmpty()) return emptyList()
 
-        val merged = mutableListOf<SkipZone>()
-        for (candidate in valid) {
-            val prev = merged.lastOrNull()
-            if (prev == null) {
-                merged += candidate
-                continue
-            }
+        // Sweep elementary boundary intervals so 3+ nested/overlapping zones never stay out-of-order or overlap
+        val points = valid.flatMap { listOf(it.startMs, it.endMs) }.distinct().sorted()
+        val elementary = mutableListOf<Pair<SkipZone, SkipZone?>>()
 
-            if (candidate.startMs <= prev.endMs) {
-                if (prev.action == candidate.action) {
-                    // Merge adjacent or overlapping zones with identical action
-                    merged[merged.lastIndex] = prev.copy(
-                        id = stableId(prev.startMs, maxOf(prev.endMs, candidate.endMs), prev.label),
-                        endMs = maxOf(prev.endMs, candidate.endMs),
-                        label = prev.label.ifBlank { candidate.label },
-                        sourceIndices = (prev.sourceIndices + candidate.sourceIndices).distinct()
-                    )
-                } else if (SkipAction.priority(prev.action) >= SkipAction.priority(candidate.action)) {
-                    // Higher-priority action (e.g. SKIP) covers overlapping portion; keep tail of lower priority if longer
-                    if (candidate.endMs > prev.endMs) {
-                        merged += candidate.copy(
-                            id = stableId(prev.endMs, candidate.endMs, candidate.label),
-                            startMs = prev.endMs
-                        )
-                    }
-                } else {
-                    // Incoming higher-priority action splits/truncates lower-priority zone
-                    if (candidate.startMs > prev.startMs) {
-                        merged[merged.lastIndex] = prev.copy(endMs = candidate.startMs)
-                    } else {
-                        merged.removeAt(merged.lastIndex)
-                    }
-                    merged += candidate
-                    if (prev.endMs > candidate.endMs) {
-                        merged += prev.copy(
-                            id = stableId(candidate.endMs, prev.endMs, prev.label),
-                            startMs = candidate.endMs
-                        )
-                    }
+        for (i in 0 until points.size - 1) {
+            val segStart = points[i]
+            val segEnd = points[i + 1]
+            if (segEnd <= segStart) continue
+
+            val covering = valid.filter { it.startMs <= segStart && it.endMs >= segEnd }
+            if (covering.isEmpty()) continue
+
+            val winnerPriority = covering.maxOf { SkipAction.priority(it.action) }
+            val winners = covering.filter { SkipAction.priority(it.action) == winnerPriority }
+            val winnerAction = winners.first().action
+            val label = winners.firstNotNullOfOrNull { it.label.takeIf(String::isNotBlank) }.orEmpty()
+            val indices = winners.flatMap { it.sourceIndices }.distinct()
+            val singleOrigin = if (winners.size == 1 &&
+                winners[0].startMs == segStart &&
+                winners[0].endMs == segEnd
+            ) winners[0] else null
+
+            val slice = SkipZone(
+                id = singleOrigin?.id ?: stableId(segStart, segEnd, label),
+                startMs = segStart,
+                endMs = segEnd,
+                action = winnerAction,
+                label = label,
+                sourceIndices = indices
+            )
+            elementary += slice to singleOrigin
+        }
+
+        if (elementary.isEmpty()) return emptyList()
+
+        val merged = mutableListOf<SkipZone>()
+        var currentOrigin: SkipZone? = null
+        for ((slice, origin) in elementary) {
+            val prev = merged.lastOrNull()
+            if (prev != null && slice.startMs <= prev.endMs && prev.action == slice.action) {
+                val mergedStart = prev.startMs
+                val mergedEnd = maxOf(prev.endMs, slice.endMs)
+                val mergedLabel = prev.label.ifBlank { slice.label }
+                val intactOrigin = currentOrigin?.takeIf {
+                    it.startMs == mergedStart && it.endMs == mergedEnd
                 }
+                merged[merged.lastIndex] = prev.copy(
+                    id = intactOrigin?.id ?: stableId(mergedStart, mergedEnd, mergedLabel),
+                    endMs = mergedEnd,
+                    label = mergedLabel,
+                    sourceIndices = (prev.sourceIndices + slice.sourceIndices).distinct()
+                )
+                currentOrigin = intactOrigin
             } else {
-                merged += candidate
+                merged += slice
+                currentOrigin = origin
             }
         }
         return merged
@@ -223,9 +257,12 @@ object SkipZoneResolver {
     internal fun detectAction(vararg titles: String): SkipAction {
         val combined = titles.joinToString(" ").lowercase()
         return when {
-            combined.contains("[mute]") || containsKeywordToken(combined, "mute") -> SkipAction.MUTE
-            combined.contains("[blur]") || combined.contains("[black]") ||
-                containsKeywordToken(combined, "blur") || containsKeywordToken(combined, "blackout") -> SkipAction.BLUR
+            combined.contains("[mute]") || combined.contains("[/mute]") -> SkipAction.MUTE
+            combined.contains("[blur]") || combined.contains("[/blur]") ||
+                combined.contains("[black]") || combined.contains("[/black]") -> SkipAction.BLUR
+            combined.contains("[skip]") || combined.contains("[/skip]") -> SkipAction.SKIP
+            containsKeywordToken(combined, "mute") -> SkipAction.MUTE
+            containsKeywordToken(combined, "blur") || containsKeywordToken(combined, "blackout") -> SkipAction.BLUR
             else -> SkipAction.SKIP
         }
     }
@@ -235,12 +272,13 @@ object SkipZoneResolver {
     private fun classifyMarkerRole(rawTitle: String): MarkerRole {
         val lower = rawTitle.trim().lowercase()
         if (lower.isEmpty()) return MarkerRole.NEUTRAL
-        if (END_KEYWORDS.any { containsKeywordToken(lower, it) || lower.contains(it) && it.startsWith("[/") }) {
-            return MarkerRole.END
-        }
-        if (START_KEYWORDS.any { containsKeywordToken(lower, it) || lower.contains(it) && it.startsWith("[") }) {
-            return MarkerRole.START
-        }
+        if (BRACKET_END_REGEX.containsMatchIn(lower)) return MarkerRole.END
+        if (BRACKET_START_PREFIX_REGEX.containsMatchIn(lower)) return MarkerRole.START
+        if (PHRASE_END_KEYWORDS.any { containsKeywordToken(lower, it) }) return MarkerRole.END
+        if (PHRASE_START_KEYWORDS.any { containsKeywordToken(lower, it) }) return MarkerRole.START
+        if (BRACKET_START_TAGS.any { lower.contains(it) }) return MarkerRole.START
+        if (END_KEYWORDS.any { containsKeywordToken(lower, it) }) return MarkerRole.END
+        if (START_KEYWORDS.any { containsKeywordToken(lower, it) }) return MarkerRole.START
         return MarkerRole.NEUTRAL
     }
 
@@ -252,6 +290,8 @@ object SkipZoneResolver {
 
     internal fun cleanLabel(rawTitle: String): String {
         return rawTitle
+            .replace(Regex("""^\[(?:skip|mute|blur|black)\]\s*start(?:\s+|$)""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""^\[/(?:skip|mute|blur|black)\]\s*end(?:\s+|$)""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\[/?(?:skip|mute|blur|black)\]""", RegexOption.IGNORE_CASE), "")
             .replace(DURATION_BRACKET_REGEX, "")
             .replace(MINUTE_SECOND_REGEX, "")

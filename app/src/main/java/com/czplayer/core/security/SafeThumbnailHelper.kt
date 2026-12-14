@@ -72,7 +72,7 @@ class SafeThumbnailHelper @Inject constructor(
             pickSafeTimestampUs(durationMs, zones) ?: return@withContext null
         }
         val zoneSig = if (zones.isEmpty()) "0" else zones.joinToString(",") { "${it.startMs}-${it.endMs}" }
-        val cacheKey = hashKey("${uri}_${safeUs}_$zoneSig")
+        val cacheKey = buildCacheKey(uri, safeUs, zoneSig)
 
         memoryCache.get(cacheKey)?.let { return@withContext it }
 
@@ -129,9 +129,19 @@ class SafeThumbnailHelper @Inject constructor(
     }
 
     fun invalidateForUri(uri: Uri) {
-        val prefix = uri.toString()
-        memoryCache.snapshot().keys.filter { it.startsWith(prefix) }.forEach { memoryCache.remove(it) }
+        val uriPrefix = "${hashKey(uri.toString())}_"
+        memoryCache.snapshot().keys
+            .filter { it.startsWith(uriPrefix) }
+            .forEach { memoryCache.remove(it) }
+        diskCacheDir.listFiles()?.forEach { file ->
+            if (file.name.startsWith(uriPrefix)) {
+                runCatching { file.delete() }
+            }
+        }
     }
+
+    internal fun buildCacheKey(uri: Uri, safeUs: Long, zoneSig: String): String =
+        "${hashKey(uri.toString())}_${hashKey("${safeUs}_$zoneSig")}"
 
     private fun scaleDown(src: Bitmap, maxW: Int, maxH: Int): Bitmap {
         val ratio = minOf(maxW.toFloat() / src.width, maxH.toFloat() / src.height, 1f)

@@ -98,8 +98,8 @@ class BrowserViewModel @Inject constructor(
             if (scanJob?.isActive != true) {
                 refresh(showSpinner = true)
             }
-        } else {
-            refreshHistorySilently()
+        } else if (scanJob?.isActive != true) {
+            refresh(showSpinner = false)
         }
     }
 
@@ -136,27 +136,6 @@ class BrowserViewModel @Inject constructor(
                 }
             } finally {
                 _uiState.update { it.copy(isLoading = false) }
-            }
-        }
-    }
-
-    private fun refreshHistorySilently() {
-        viewModelScope.launch {
-            val historyMap = libraryRepository.getAllHistoriesByUri()
-            _uiState.update { state ->
-                val updatedFolders = state.folders.map { folder ->
-                    folder.copy(
-                        videos = folder.videos.map { v ->
-                            val h = historyMap[v.uri.toString()]
-                            if (h != null) {
-                                v.copy(lastPositionMs = h.lastPositionMs, playCount = h.playCount)
-                            } else {
-                                v
-                            }
-                        }
-                    )
-                }
-                state.copy(isLoading = false, folders = updatedFolders)
             }
         }
     }

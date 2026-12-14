@@ -173,6 +173,15 @@ class MxGestureOverlayView @JvmOverloads constructor(
                 wasMultiTouch = true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIndex = event.actionIndex
+                val remainingIndex = if (liftedIndex == 0) 1 else 0
+                if (remainingIndex < event.pointerCount) {
+                    lastX = event.getX(remainingIndex)
+                    lastY = event.getY(remainingIndex)
+                }
+            }
+
             MotionEvent.ACTION_MOVE -> {
                 if (scaleDetector.isInProgress || event.pointerCount > 1) {
                     lastX = event.x
@@ -238,6 +247,11 @@ class MxGestureOverlayView @JvmOverloads constructor(
                 totalSeekDeltaMs = 0L
             }
         }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
         return true
     }
 

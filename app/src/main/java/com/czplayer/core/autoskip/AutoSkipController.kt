@@ -47,6 +47,7 @@ class AutoSkipController(
     private var pendingUndo: UndoSkipState? = null
     private var curtainActive: Boolean = false
 
+    @Synchronized
     fun configure(zones: List<SkipZone>, newSettings: AutoSkipSettings) {
         allZones = zones.sortedBy { it.startMs }
         settings = newSettings
@@ -57,20 +58,26 @@ class AutoSkipController(
         }
     }
 
+    @Synchronized
     fun getActiveZones(): List<SkipZone> = activeZones
 
+    @Synchronized
     fun getAllZones(): List<SkipZone> = allZones
 
+    @Synchronized
     fun getSettings(): AutoSkipSettings = settings
 
+    @Synchronized
     fun shouldShowSeekbarMarkers(): Boolean =
         settings.enabled && settings.profile == AutoSkipProfile.CONVENIENCE
 
+    @Synchronized
     fun shouldDisableScrubbingPreviewAt(positionMs: Long): Boolean {
         if (!settings.enabled || settings.profile != AutoSkipProfile.STRICT) return false
         return activeZones.any { it.contains(positionMs) }
     }
 
+    @Synchronized
     fun onInitialLoad(durationMs: Long): SkipCommand {
         if (!settings.enabled || activeZones.isEmpty()) return SkipCommand.None
         val zeroZone = activeZones.firstOrNull { it.action == SkipAction.SKIP && it.startMs <= 150L }
@@ -81,9 +88,15 @@ class AutoSkipController(
         ) {
             return SkipCommand.ShowPrompt(zeroZone)
         }
+        val now = clockMs()
+        lastSeekZoneId = zeroZone.id
+        lastSeekWallMs = now
+        lastSeekTargetMs = zeroZone.endMs
+        curtainActive = true
         return buildSkipCommand(zeroZone, durationMs, allowUndo = false)
     }
 
+    @Synchronized
     fun onPlaybackPosition(
         positionMs: Long,
         durationMs: Long,
@@ -116,10 +129,9 @@ class AutoSkipController(
         var promptZone: SkipZone? = null
 
         if (skipCandidate != null) {
-            val isCooldownLoop = lastSeekZoneId == skipCandidate.id &&
-                (now - lastSeekWallMs) < 1200L &&
-                positionMs >= lastSeekTargetMs - 1500L &&
-                positionMs < skipCandidate.endMs
+            val isSameRecentZone = lastSeekZoneId == skipCandidate.id && (now - lastSeekWallMs) < 1200L
+            val isCooldownLoop = isSameRecentZone &&
+                (curtainActive || (positionMs >= lastSeekTargetMs - 1500L && positionMs < skipCandidate.endMs))
 
             if (!isCooldownLoop) {
                 if (settings.profile == AutoSkipProfile.CONVENIENCE &&
@@ -171,6 +183,7 @@ class AutoSkipController(
         return command to overlay
     }
 
+    @Synchronized
     fun onSeekCompleted() {
         curtainActive = false
     }
@@ -181,14 +194,21 @@ class AutoSkipController(
      * 2. Strict Mode forward seek: seeking into a SKIP zone immediately jumps to endMs.
      * 3. Convenience Mode forward seek: temporarily bypasses that zone so user can inspect it.
      */
+    @Synchronized
     fun onUserSeekRequested(
         fromPositionMs: Long,
         rawTargetMs: Long,
         durationMs: Long
     ): Long {
-        if (!settings.enabled || activeZones.isEmpty()) return rawTargetMs
+        if (!settings.enabled || activeZones.isEmpty()) {
+            return if (durationMs > 0L) rawTargetMs.coerceIn(0L, durationMs) else rawTargetMs.coerceAtLeast(0L)
+        }
 
-        val clampedTarget = rawTargetMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
+        val clampedTarget = if (durationMs > 0L) {
+            rawTargetMs.coerceIn(0L, durationMs)
+        } else {
+            rawTargetMs.coerceAtLeast(0L)
+        }
         val isBackward = clampedTarget < fromPositionMs
 
         val hitZone = activeZones.firstOrNull {
@@ -224,11 +244,25 @@ class AutoSkipController(
         }
     }
 
+    @Synchronized
     fun confirmPromptSkip(zone: SkipZone, durationMs: Long): SkipCommand {
+        val now = clockMs()
+        lastSeekZoneId = zone.id
+        lastSeekWallMs = now
+        lastSeekTargetMs = zone.endMs
         curtainActive = true
-        return buildSkipCommand(zone, durationMs, allowUndo = true)
+        val command = buildSkipCommand(zone, durationMs, allowUndo = true)
+        if (command is SkipCommand.SeekTo && command.showUndoBanner) {
+            pendingUndo = UndoSkipState(
+                zone = zone,
+                returnPositionMs = zone.startMs,
+                expiresAtWallMs = now + 3000L
+            )
+        }
+        return command
     }
 
+    @Synchronized
     fun undoLastSkip(): Long? {
         if (settings.profile == AutoSkipProfile.STRICT) return null
         val undo = pendingUndo ?: return null
@@ -237,6 +271,7 @@ class AutoSkipController(
         return undo.returnPositionMs
     }
 
+    @Synchronized
     fun clearSessionBypasses() {
         bypassedZoneIds.clear()
         pendingUndo = null
@@ -244,12 +279,14 @@ class AutoSkipController(
         lastSeekZoneId = null
     }
 
+    @Synchronized
     fun isPositionInSkipZone(positionMs: Long): Boolean =
         settings.enabled && activeZones.any { it.action == SkipAction.SKIP && it.contains(positionMs) }
 
     /**
      * Validates A-B Repeat point so users don't trap A or B inside a skipped inappropriate scene.
      */
+    @Synchronized
     fun sanitizeAbRepeatPoint(pointMs: Long, isPointB: Boolean): Long {
         if (!settings.enabled) return pointMs
         val hit = activeZones.firstOrNull { it.action == SkipAction.SKIP && it.contains(pointMs) }
@@ -257,12 +294,15 @@ class AutoSkipController(
         return if (isPointB) hit.startMs.coerceAtLeast(0L) else hit.endMs
     }
 
+    @Synchronized
     fun shouldSuppressSubtitle(subStartMs: Long, subEndMs: Long, subtitleDelayMs: Long): Boolean {
         if (!settings.enabled || activeZones.isEmpty()) return false
         val effectiveStart = subStartMs + subtitleDelayMs
         val effectiveEnd = subEndMs + subtitleDelayMs
         return activeZones.any { zone ->
-            effectiveEnd > zone.startMs && effectiveStart < zone.endMs
+            zone.id !in bypassedZoneIds &&
+                effectiveEnd > zone.startMs &&
+                effectiveStart < zone.endMs
         }
     }
 

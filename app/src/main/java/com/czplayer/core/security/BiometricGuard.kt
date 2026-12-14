@@ -19,9 +19,8 @@ class BiometricGuard @Inject constructor(
 ) {
     fun canAuthenticateBiometric(context: Context): Boolean {
         val mgr = BiometricManager.from(context)
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        return mgr.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+        return mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
     }
 
     fun requireAuthorization(
@@ -73,6 +72,7 @@ class BiometricGuard @Inject constructor(
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
             .setNegativeButtonText("Gunakan PIN")
             .build()
         prompt.authenticate(info)

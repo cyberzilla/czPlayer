@@ -29,6 +29,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ln
@@ -52,7 +54,9 @@ class MpvPlayerEngine @Inject constructor(
         val filePath: String?,
         val decoderMode: DecoderMode,
         val startPositionMs: Long,
-        val externalSubtitlePaths: List<String>
+        val externalSubtitlePaths: List<String>,
+        val generation: Long,
+        val isDecoderReload: Boolean
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -66,19 +70,28 @@ class MpvPlayerEngine @Inject constructor(
     @Volatile private var surfaceHeight: Int = 0
     private var activePfd: ParcelFileDescriptor? = null
 
-    private var currentUri: Uri? = null
-    private var currentFilePath: String? = null
-    private var pendingResumeMs: Long = 0L
+    @Volatile private var currentUri: Uri? = null
+    @Volatile private var currentFilePath: String? = null
+    @Volatile private var currentDisplayTitle: String? = null
+    @Volatile var backgroundPlayEnabled: Boolean = false
+    @Volatile private var pendingResumeMs: Long = 0L
+    @Volatile private var pendingResumeIsDecoderReload: Boolean = false
     private var pendingLoad: PendingMediaLoad? = null
-    private var pendingExternalSubtitles: MutableList<String> = mutableListOf()
-    private var isFileLoadedOnMpvThread: Boolean = false
-    private var loadGeneration: Long = 0L
-    private var startedGeneration: Long = -1L
-    private var userManuallyMuted: Boolean = false
-    private var externalCues: List<SubtitleCue> = emptyList()
+    private val pendingSubtitlesLock = Any()
+    private val pendingExternalSubtitles = mutableListOf<String>()
+    private val attachedExternalSubtitlePaths = mutableListOf<String>()
+    @Volatile private var isFileLoadedOnMpvThread: Boolean = false
+    private val loadGeneration = AtomicLong(0L)
+    @Volatile private var startedGeneration: Long = -1L
+    @Volatile private var userManuallyMuted: Boolean = false
+    @Volatile private var externalCues: List<SubtitleCue> = emptyList()
+    private val tickerInFlight = AtomicBoolean(false)
+    private val evalLock = Any()
     private var tickerJob: Job? = null
     private var curtainTimeoutJob: Job? = null
-    private var lastErrorLog: String? = null
+    @Volatile private var lastErrorLog: String? = null
+    private var lastSentMute: Boolean? = null
+    private var lastSentSubVisibility: Boolean? = null
 
     private lateinit var fontPaths: SubtitleFontProvider.FontPaths
 
@@ -225,31 +238,59 @@ class MpvPlayerEngine @Inject constructor(
         filePath: String?,
         decoderMode: DecoderMode = DecoderMode.AUTO,
         startPositionMs: Long = 0L,
-        externalSubtitlePaths: List<String> = emptyList()
+        externalSubtitlePaths: List<String> = emptyList(),
+        preserveSessionState: Boolean = false
     ) {
         ensureInitialized()
+        val generation = loadGeneration.incrementAndGet()
+        val subsForLoad = synchronized(pendingSubtitlesLock) {
+            if (!preserveSessionState) {
+                attachedExternalSubtitlePaths.clear()
+            }
+            externalSubtitlePaths.forEach { path ->
+                if (path !in attachedExternalSubtitlePaths) {
+                    attachedExternalSubtitlePaths += path
+                }
+            }
+            attachedExternalSubtitlePaths.toList()
+        }
         val request = PendingMediaLoad(
             uri = uri,
             filePath = filePath,
             decoderMode = decoderMode,
             startPositionMs = startPositionMs,
-            externalSubtitlePaths = externalSubtitlePaths
+            externalSubtitlePaths = subsForLoad,
+            generation = generation,
+            isDecoderReload = preserveSessionState
         )
         currentUri = uri
         currentFilePath = filePath
         pendingResumeMs = startPositionMs
-        externalCues = emptyList()
-        autoSkipController.clearSessionBypasses()
+        pendingResumeIsDecoderReload = preserveSessionState
+        lastErrorLog = null
 
-        _state.update {
-            it.copy(
-                isLoaded = false,
-                isEnded = false,
-                decoderMode = decoderMode,
-                abRepeatStartMs = null,
-                abRepeatEndMs = null,
-                errorMessage = null
-            )
+        if (!preserveSessionState) {
+            externalCues = emptyList()
+            autoSkipController.clearSessionBypasses()
+            _state.update { current ->
+                EnginePlaybackState(
+                    isInitialized = current.isInitialized,
+                    decoderMode = decoderMode,
+                    boostVolumePercent = current.boostVolumePercent,
+                    equalizerEnabled = current.equalizerEnabled,
+                    equalizerBandsDb = current.equalizerBandsDb,
+                    subtitleStyle = current.subtitleStyle
+                )
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    isLoaded = false,
+                    isEnded = false,
+                    decoderMode = decoderMode,
+                    errorMessage = null
+                )
+            }
         }
 
         mpvExecutor.execute {
@@ -265,12 +306,28 @@ class MpvPlayerEngine @Inject constructor(
 
     private fun executeLoadOnMpvThread(request: PendingMediaLoad) {
         val instance = mpv ?: return
+        if (request.generation != loadGeneration.get()) return
         closeActivePfd()
 
-        loadGeneration++
         isFileLoadedOnMpvThread = false
-        pendingExternalSubtitles = request.externalSubtitlePaths.toMutableList()
+        lastSentMute = null
+        lastSentSubVisibility = null
+        synchronized(pendingSubtitlesLock) {
+            pendingExternalSubtitles.clear()
+            pendingExternalSubtitles.addAll(request.externalSubtitlePaths)
+        }
         instance.setPropertyString("hwdec", request.decoderMode.hwdecValue)
+        if (!request.isDecoderReload) {
+            instance.setPropertyDouble("speed", 1.0)
+            instance.setPropertyDouble("sub-delay", 0.0)
+            instance.setPropertyBoolean("sub-visibility", true)
+            instance.setPropertyDouble("video-zoom", 0.0)
+            instance.setPropertyDouble("video-pan-x", 0.0)
+            instance.setPropertyDouble("video-pan-y", 0.0)
+            instance.setPropertyBoolean("mute", userManuallyMuted)
+            lastSentMute = userManuallyMuted
+            lastSentSubVisibility = true
+        }
 
         val targetSource = resolvePlayablePath(request.uri, request.filePath)
         if (targetSource == null) {
@@ -325,7 +382,19 @@ class MpvPlayerEngine @Inject constructor(
                 durationMs = current.durationMs
             )
         } else {
-            rawTargetMs.coerceIn(0L, current.durationMs.coerceAtLeast(0L))
+            if (current.durationMs > 0L) {
+                rawTargetMs.coerceIn(0L, current.durationMs)
+            } else {
+                rawTargetMs.coerceAtLeast(0L)
+            }
+        }
+
+        if (isUserGesture && current.zoneOverlay.isCurtainActive && !autoSkipController.isPositionInSkipZone(targetMs)) {
+            autoSkipController.onSeekCompleted()
+            _state.update {
+                it.copy(zoneOverlay = it.zoneOverlay.copy(isCurtainActive = false))
+            }
+            applyMuteState(_state.value.zoneOverlay.isZoneMuted)
         }
 
         val targetSec = targetMs / 1000.0
@@ -333,7 +402,7 @@ class MpvPlayerEngine @Inject constructor(
         mpvExecutor.execute {
             mpv?.command(arrayOf("seek", "%.3f".format(Locale.US, targetSec), mode))
         }
-        _state.update { it.copy(positionMs = targetMs) }
+        _state.update { it.copy(positionMs = targetMs, isEnded = false) }
     }
 
     fun seekRelative(deltaMs: Long) {
@@ -345,7 +414,13 @@ class MpvPlayerEngine @Inject constructor(
         _state.update { it.copy(decoderMode = mode) }
         val uri = currentUri
         if (uri != null) {
-            loadMedia(uri, currentFilePath, mode, startPositionMs = currentPos)
+            loadMedia(
+                uri = uri,
+                filePath = currentFilePath,
+                decoderMode = mode,
+                startPositionMs = currentPos,
+                preserveSessionState = true
+            )
         } else {
             mpvExecutor.execute { mpv?.setPropertyString("hwdec", mode.hwdecValue) }
         }
@@ -369,7 +444,7 @@ class MpvPlayerEngine @Inject constructor(
     }
 
     fun setEqualizer(enabled: Boolean, bandsDb: List<Float>) {
-        val normalized = if (bandsDb.size == 10) bandsDb else List(10) { 0f }
+        val normalized = if (bandsDb.size == 10) bandsDb.toList() else List(10) { 0f }
         _state.update { it.copy(equalizerEnabled = enabled, equalizerBandsDb = normalized) }
         mpvExecutor.execute {
             applyAudioFiltersInternal()
@@ -433,16 +508,33 @@ class MpvPlayerEngine @Inject constructor(
     }
 
     fun addExternalSubtitle(path: String, select: Boolean = false) {
+        synchronized(pendingSubtitlesLock) {
+            if (path !in attachedExternalSubtitlePaths) {
+                attachedExternalSubtitlePaths += path
+            }
+        }
         mpvExecutor.execute {
             val instance = mpv
-            if (instance == null || !isFileLoadedOnMpvThread) {
-                if (path !in pendingExternalSubtitles) {
-                    pendingExternalSubtitles += path
+            var queued = false
+            synchronized(pendingSubtitlesLock) {
+                if (instance == null || !isFileLoadedOnMpvThread) {
+                    if (path !in pendingExternalSubtitles) {
+                        pendingExternalSubtitles += path
+                    }
+                    queued = true
                 }
-            } else {
+            }
+            if (!queued && instance != null) {
                 instance.command(arrayOf("sub-add", path, if (select) "select" else "auto"))
                 refreshTrackList()
             }
+        }
+    }
+
+    fun clearExternalSubtitlesAndReload(paths: List<String>) {
+        synchronized(pendingSubtitlesLock) {
+            attachedExternalSubtitlePaths.clear()
+            attachedExternalSubtitlePaths.addAll(paths)
         }
     }
 
@@ -489,6 +581,10 @@ class MpvPlayerEngine @Inject constructor(
         _state.update { it.copy(subtitleVisible = visible) }
         mpvExecutor.execute {
             mpv?.setPropertyBoolean("sub-visibility", visible)
+            lastSentSubVisibility = visible
+        }
+        if (visible) {
+            refreshAutoSkipCheckNow()
         }
     }
 
@@ -513,6 +609,13 @@ class MpvPlayerEngine @Inject constructor(
         seekTo(target, isUserGesture = false, exact = true)
     }
 
+    fun setDisplayTitle(title: String) {
+        currentDisplayTitle = title
+    }
+
+    fun getActiveMediaInfo(): Triple<Uri?, String?, String?> =
+        Triple(currentUri, currentFilePath, currentDisplayTitle)
+
     fun refreshAutoSkipCheckNow() {
         val s = _state.value
         if (!s.isLoaded) return
@@ -521,9 +624,27 @@ class MpvPlayerEngine @Inject constructor(
 
     fun stopAndRelease() {
         tickerJob?.cancel()
-        curtainTimeoutJob?.cancel()
+        tickerJob = null
+        synchronized(evalLock) {
+            curtainTimeoutJob?.cancel()
+            curtainTimeoutJob = null
+        }
+        tickerInFlight.set(false)
+        pendingLoad = null
+        currentUri = null
+        currentFilePath = null
+        pendingResumeMs = 0L
+        externalCues = emptyList()
+        synchronized(pendingSubtitlesLock) {
+            pendingExternalSubtitles.clear()
+            attachedExternalSubtitlePaths.clear()
+        }
+        autoSkipController.clearSessionBypasses()
         mpvExecutor.execute {
             closeActivePfd()
+            isFileLoadedOnMpvThread = false
+            lastSentMute = null
+            lastSentSubVisibility = null
             mpv?.removeObserver(this)
             mpv?.removeLogObserver(logObserver)
             mpv?.destroy()
@@ -534,18 +655,23 @@ class MpvPlayerEngine @Inject constructor(
 
     private fun startTicker() {
         tickerJob?.cancel()
+        tickerInFlight.set(false)
         tickerJob = scope.launch {
             while (isActive) {
                 val s = _state.value
-                if (s.isLoaded && s.isPlaying) {
+                if (s.isLoaded && s.isPlaying && tickerInFlight.compareAndSet(false, true)) {
                     mpvExecutor.execute {
-                        val livePosMs = (mpv?.getPropertyDouble("time-pos")?.times(1000.0))?.toLong()
-                            ?: _state.value.positionMs
-                        scope.launch {
-                            val latest = _state.value
-                            if (latest.isLoaded && latest.isPlaying) {
-                                evaluateAutoSkipAndAbRepeat(livePosMs, latest.durationMs, latest.playbackSpeed)
+                        try {
+                            val livePosMs = (mpv?.getPropertyDouble("time-pos")?.times(1000.0))?.toLong()
+                                ?: _state.value.positionMs
+                            scope.launch {
+                                val latest = _state.value
+                                if (latest.isLoaded && latest.isPlaying) {
+                                    evaluateAutoSkipAndAbRepeat(livePosMs, latest.durationMs, latest.playbackSpeed)
+                                }
                             }
+                        } finally {
+                            tickerInFlight.set(false)
                         }
                     }
                 }
@@ -555,23 +681,25 @@ class MpvPlayerEngine @Inject constructor(
     }
 
     private fun evaluateAutoSkipAndAbRepeat(posMs: Long, durationMs: Long, speed: Float) {
-        val s = _state.value
-        val abA = s.abRepeatStartMs
-        val abB = s.abRepeatEndMs
-        if (abA != null && abB != null && abB > abA && posMs >= abB) {
-            seekTo(abA, isUserGesture = false, exact = true)
-            return
-        }
+        synchronized(evalLock) {
+            val s = _state.value
+            val abA = s.abRepeatStartMs
+            val abB = s.abRepeatEndMs
+            if (abA != null && abB != null && abB > abA && posMs >= abB) {
+                seekTo(abA, isUserGesture = false, exact = true)
+                return
+            }
 
-        val (cmd, overlay) = autoSkipController.onPlaybackPosition(
-            positionMs = posMs,
-            durationMs = durationMs,
-            playbackSpeed = speed.toDouble()
-        )
-        _state.update { it.copy(zoneOverlay = overlay) }
-        applyMuteState(overlay.isZoneMuted)
-        applySubtitleSuppression(posMs, overlay.isZoneMuted || overlay.isZoneBlurred || overlay.isCurtainActive)
-        executeSkipCommand(cmd)
+            val (cmd, overlay) = autoSkipController.onPlaybackPosition(
+                positionMs = posMs,
+                durationMs = durationMs,
+                playbackSpeed = speed.toDouble()
+            )
+            _state.update { it.copy(zoneOverlay = overlay) }
+            applyMuteState(overlay.isZoneMuted)
+            applySubtitleSuppression(posMs, overlay.isZoneMuted || overlay.isZoneBlurred || overlay.isCurtainActive)
+            executeSkipCommand(cmd)
+        }
     }
 
     private fun executeSkipCommand(cmd: SkipCommand) {
@@ -580,13 +708,15 @@ class MpvPlayerEngine @Inject constructor(
             is SkipCommand.SeekTo -> {
                 _state.update { it.copy(zoneOverlay = it.zoneOverlay.copy(isCurtainActive = true)) }
                 applyMuteState(true)
-                curtainTimeoutJob?.cancel()
-                curtainTimeoutJob = scope.launch {
-                    delay(700L)
-                    if (_state.value.zoneOverlay.isCurtainActive) {
-                        autoSkipController.onSeekCompleted()
-                        _state.update { it.copy(zoneOverlay = it.zoneOverlay.copy(isCurtainActive = false)) }
-                        applyMuteState(_state.value.zoneOverlay.isZoneMuted)
+                synchronized(evalLock) {
+                    curtainTimeoutJob?.cancel()
+                    curtainTimeoutJob = scope.launch {
+                        delay(700L)
+                        if (_state.value.zoneOverlay.isCurtainActive) {
+                            autoSkipController.onSeekCompleted()
+                            _state.update { it.copy(zoneOverlay = it.zoneOverlay.copy(isCurtainActive = false)) }
+                            applyMuteState(_state.value.zoneOverlay.isZoneMuted)
+                        }
                     }
                 }
                 mpvExecutor.execute {
@@ -603,7 +733,13 @@ class MpvPlayerEngine @Inject constructor(
                 }
             }
             is SkipCommand.CompletePlayback -> {
-                _state.update { it.copy(zoneOverlay = it.zoneOverlay.copy(isCurtainActive = true)) }
+                _state.update {
+                    it.copy(
+                        isEnded = true,
+                        isPlaying = false,
+                        zoneOverlay = it.zoneOverlay.copy(isCurtainActive = true)
+                    )
+                }
                 applyMuteState(true)
                 pause()
                 _events.tryEmit(EngineEvent.PlaybackCompletedBySkip)
@@ -614,7 +750,10 @@ class MpvPlayerEngine @Inject constructor(
     private fun applyMuteState(zoneMuted: Boolean) {
         val effectiveMute = userManuallyMuted || zoneMuted
         mpvExecutor.execute {
-            mpv?.setPropertyBoolean("mute", effectiveMute)
+            if (lastSentMute != effectiveMute) {
+                mpv?.setPropertyBoolean("mute", effectiveMute)
+                lastSentMute = effectiveMute
+            }
         }
     }
 
@@ -628,8 +767,12 @@ class MpvPlayerEngine @Inject constructor(
             autoSkipController = autoSkipController,
             isZoneMutedOrBlurred = zoneActive
         )
+        val targetVisible = !shouldHide
         mpvExecutor.execute {
-            mpv?.setPropertyBoolean("sub-visibility", !shouldHide)
+            if (lastSentSubVisibility != targetVisible) {
+                mpv?.setPropertyBoolean("sub-visibility", targetVisible)
+                lastSentSubVisibility = targetVisible
+            }
         }
     }
 
@@ -685,16 +828,21 @@ class MpvPlayerEngine @Inject constructor(
     override fun event(eventId: Int) {
         when (eventId) {
             MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
-                startedGeneration = loadGeneration
-                isFileLoadedOnMpvThread = false
+                startedGeneration = loadGeneration.get()
+                synchronized(pendingSubtitlesLock) {
+                    isFileLoadedOnMpvThread = false
+                }
             }
             MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 val instance = mpv ?: return
-                isFileLoadedOnMpvThread = true
+                val subsToAttach = synchronized(pendingSubtitlesLock) {
+                    isFileLoadedOnMpvThread = true
+                    val copy = pendingExternalSubtitles.toList()
+                    pendingExternalSubtitles.clear()
+                    copy
+                }
                 val durMs = ((instance.getPropertyDouble("duration") ?: 0.0) * 1000.0).toLong()
                 val hwActive = instance.getPropertyString("hwdec-current").orEmpty()
-                val subsToAttach = pendingExternalSubtitles.toList()
-                pendingExternalSubtitles.clear()
                 subsToAttach.forEachIndexed { idx, subPath ->
                     if (File(subPath).canRead()) {
                         instance.command(arrayOf("sub-add", subPath, if (idx == 0) "select" else "auto"))
@@ -710,17 +858,29 @@ class MpvPlayerEngine @Inject constructor(
                     )
                 }
 
-                val initialSkip = autoSkipController.onInitialLoad(durMs)
-                if (initialSkip is SkipCommand.SeekTo) {
-                    executeSkipCommand(initialSkip)
-                } else if (pendingResumeMs > 0L) {
-                    seekTo(pendingResumeMs, isUserGesture = true, exact = false)
-                    pendingResumeMs = 0L
+                val resumeMs = pendingResumeMs
+                val isDecoderReload = pendingResumeIsDecoderReload
+                pendingResumeMs = 0L
+                pendingResumeIsDecoderReload = false
+
+                if (resumeMs > 0L) {
+                    seekTo(resumeMs, isUserGesture = !isDecoderReload, exact = isDecoderReload)
+                } else {
+                    val initialSkip = autoSkipController.onInitialLoad(durMs)
+                    if (initialSkip !is SkipCommand.None) {
+                        executeSkipCommand(initialSkip)
+                        if (initialSkip is SkipCommand.CompletePlayback) {
+                            return
+                        }
+                    }
                 }
                 play()
             }
             MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
-                curtainTimeoutJob?.cancel()
+                synchronized(evalLock) {
+                    curtainTimeoutJob?.cancel()
+                    curtainTimeoutJob = null
+                }
                 autoSkipController.onSeekCompleted()
                 _state.update {
                     it.copy(
@@ -747,7 +907,7 @@ class MpvPlayerEngine @Inject constructor(
                 }
             }
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
-                if (startedGeneration != loadGeneration) {
+                if (startedGeneration != loadGeneration.get()) {
                     return
                 }
                 val s = _state.value
@@ -772,14 +932,16 @@ class MpvPlayerEngine @Inject constructor(
             DecoderMode.HW_PLUS -> DecoderMode.SW
             DecoderMode.SW -> null
         }
-        if (nextFallback != null && currentUri != null) {
+        val uri = currentUri
+        if (nextFallback != null && uri != null) {
             _events.tryEmit(EngineEvent.DecoderFallbackOccurred(currentMode, nextFallback))
             scope.launch {
                 loadMedia(
-                    uri = currentUri!!,
+                    uri = uri,
                     filePath = currentFilePath,
                     decoderMode = nextFallback,
-                    startPositionMs = _state.value.positionMs
+                    startPositionMs = _state.value.positionMs,
+                    preserveSessionState = true
                 )
             }
             return

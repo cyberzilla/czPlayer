@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="cz_primary">#38BDF8</color>
-    <color name="cz_primary_dark">#0284C7</color>
     <color name="cz_accent">#F59E0B</color>
     <color name="cz_danger">#EF4444</color>
     <color name="cz_bg_dark">#0B0F19</color>

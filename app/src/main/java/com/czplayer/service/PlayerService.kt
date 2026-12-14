@@ -22,12 +22,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
 @AndroidEntryPoint
 class PlayerService : MediaSessionService() {
+
+    private data class SessionSnapshot(
+        val isEnded: Boolean,
+        val isBuffering: Boolean,
+        val isLoaded: Boolean,
+        val isPlaying: Boolean,
+        val durationMs: Long,
+        val playbackSpeed: Float
+    )
 
     @Inject lateinit var engine: MpvPlayerEngine
 
@@ -56,8 +67,34 @@ class PlayerService : MediaSessionService() {
             .build()
 
         serviceScope.launch {
-            engine.state.collect {
-                bridgePlayer.notifyStateUpdated()
+            var lastSnapshot: SessionSnapshot? = null
+            var lastPosMs = 0L
+            var lastPosWallMs = System.currentTimeMillis()
+
+            engine.state.collectLatest { state ->
+                val snapshot = SessionSnapshot(
+                    isEnded = state.isEnded,
+                    isBuffering = state.isBuffering,
+                    isLoaded = state.isLoaded,
+                    isPlaying = state.isPlaying,
+                    durationMs = state.durationMs,
+                    playbackSpeed = state.playbackSpeed
+                )
+                val now = System.currentTimeMillis()
+                val elapsedWall = (now - lastPosWallMs).coerceAtLeast(0L)
+                val expectedPosMs = if (state.isPlaying) {
+                    lastPosMs + (elapsedWall * state.playbackSpeed).toLong()
+                } else {
+                    lastPosMs
+                }
+                val jumped = abs(state.positionMs - expectedPosMs) > 1_500L
+
+                if (snapshot != lastSnapshot || jumped) {
+                    lastSnapshot = snapshot
+                    lastPosMs = state.positionMs
+                    lastPosWallMs = now
+                    bridgePlayer.notifyStateUpdated()
+                }
             }
         }
     }
@@ -69,6 +106,8 @@ class PlayerService : MediaSessionService() {
             ACTION_SET_METADATA -> {
                 currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: "czPlayer"
                 backgroundPlayEnabled = intent.getBooleanExtra(EXTRA_BACKGROUND_PLAY, backgroundPlayEnabled)
+                engine.backgroundPlayEnabled = backgroundPlayEnabled
+                engine.setDisplayTitle(currentTitle)
                 bridgePlayer.updateMetadata(currentTitle)
             }
             ACTION_SET_SLEEP_TIMER -> {
@@ -100,6 +139,7 @@ class PlayerService : MediaSessionService() {
         mediaSession?.release()
         mediaSession = null
         serviceScope.cancel()
+        engine.stopAndRelease()
         super.onDestroy()
     }
 

@@ -79,4 +79,58 @@ class EdgeCaseAndSubtitleTest {
         assertFalse(SubtitleSuppressor.shouldHideSubtitleAt(12_000L, 0L, cues, controller, false))
         assertTrue(SubtitleSuppressor.shouldHideSubtitleAt(15_500L, 2_000L, cues, controller, false))
     }
+
+    @Test
+    fun `confirmPromptSkip sets pendingUndo, respects cooldown, and allows subtitle after undo`() {
+        var now = 1000L
+        val controller = AutoSkipController(clockMs = { now })
+        val zone = SkipZone(id = "intro", startMs = 20_000L, endMs = 50_000L, action = SkipAction.SKIP)
+        controller.configure(
+            listOf(zone),
+            AutoSkipSettings(
+                enabled = true,
+                profile = AutoSkipProfile.CONVENIENCE,
+                convenienceBehavior = ConvenienceBehavior.PROMPT_BUTTON
+            )
+        )
+
+        val (promptCmd, promptOverlay) = controller.onPlaybackPosition(21_000L, durationMs = 200_000L)
+        assertTrue(promptCmd is SkipCommand.ShowPrompt)
+        assertEquals(zone, promptOverlay.activePromptZone)
+
+        val skipCmd = controller.confirmPromptSkip(zone, durationMs = 200_000L)
+        assertTrue(skipCmd is SkipCommand.SeekTo)
+        assertTrue((skipCmd as SkipCommand.SeekTo).showUndoBanner)
+
+        // Immediate tick before seek settles should respect cooldown and keep pendingUndo visible
+        now += 50L
+        val (cooldownCmd, afterOverlay) = controller.onPlaybackPosition(49_500L, durationMs = 200_000L)
+        assertEquals(SkipCommand.None, cooldownCmd)
+        assertEquals(zone, afterOverlay.pendingUndo?.zone)
+
+        val undoTarget = controller.undoLastSkip()
+        assertEquals(20_000L, undoTarget)
+        assertFalse(controller.shouldSuppressSubtitle(25_000L, 27_000L, 0L))
+    }
+
+    @Test
+    fun `onInitialLoad sets cooldown and handles unknown duration seek safely`() {
+        var now = 1000L
+        val controller = AutoSkipController(clockMs = { now })
+        val zeroZone = SkipZone(id = "z0", startMs = 0L, endMs = 15_000L, action = SkipAction.SKIP)
+        controller.configure(listOf(zeroZone), AutoSkipSettings(enabled = true, profile = AutoSkipProfile.STRICT))
+
+        val initial = controller.onInitialLoad(durationMs = 120_000L)
+        assertTrue(initial is SkipCommand.SeekTo)
+        assertEquals(15_000L, (initial as SkipCommand.SeekTo).targetMs)
+
+        // Next tick at 0ms within cooldown should NOT double-trigger
+        now += 50L
+        val (tickCmd, _) = controller.onPlaybackPosition(0L, durationMs = 120_000L)
+        assertEquals(SkipCommand.None, tickCmd)
+
+        // Unknown duration (0L) should still allow user forward seek without clamping to 0
+        val seekWhenUnknownDur = controller.onUserSeekRequested(fromPositionMs = 0L, rawTargetMs = 45_000L, durationMs = 0L)
+        assertEquals(45_000L, seekWhenUnknownDur)
+    }
 }
