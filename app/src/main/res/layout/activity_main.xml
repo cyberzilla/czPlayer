@@ -15,15 +15,79 @@
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            android:background="@color/cz_surface_dark"
-            app:title="czPlayer"
+            android:background="@color/cz_bg_dark"
+            app:title="Folders"
             app:titleTextColor="@color/cz_text_primary" />
+
+        <!-- MX-style Horizontal Filter Chips -->
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="14dp"
+            android:paddingBottom="8dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/chipFilterAll"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_chip_selected"
+                    android:gravity="center"
+                    android:paddingHorizontal="14dp"
+                    android:text="Semua"
+                    android:textColor="@color/cz_primary"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipFilterNew"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_chip_unselected"
+                    android:gravity="center"
+                    android:paddingHorizontal="14dp"
+                    android:text="Baru (NEW)"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="12.5sp" />
+
+                <TextView
+                    android:id="@+id/chipFilterPbf"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_chip_unselected"
+                    android:gravity="center"
+                    android:paddingHorizontal="14dp"
+                    android:text="Ada .PBF"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="12.5sp" />
+
+                <TextView
+                    android:id="@+id/chipFilterSub"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_chip_unselected"
+                    android:gravity="center"
+                    android:paddingHorizontal="14dp"
+                    android:text="Subtitle"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
+        </HorizontalScrollView>
 
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/cardStoragePermission"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_margin="12dp"
+            android:layout_marginHorizontal="14dp"
+            android:layout_marginBottom="8dp"
             android:visibility="gone"
             app:cardBackgroundColor="@color/cz_surface_elevated"
             app:cardCornerRadius="12dp"
@@ -41,7 +105,7 @@
                     android:layout_height="wrap_content"
                     android:text="@string/grant_all_files_title"
                     android:textColor="@color/cz_accent"
-                    android:textSize="15sp"
+                    android:textSize="14.5sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -50,7 +114,7 @@
                     android:layout_marginTop="4dp"
                     android:text="@string/grant_all_files_desc"
                     android:textColor="@color/cz_text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="12.5sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnGrantAllFiles"
@@ -77,7 +141,9 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:padding="12dp" />
+                    android:paddingHorizontal="6dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="88dp" />
             </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
 
             <TextView
@@ -93,5 +159,19 @@
                 android:visibility="gone" />
         </FrameLayout>
     </LinearLayout>
+
+    <!-- MX-style Floating Resume Play Button -->
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
+        android:id="@+id/fabResumePlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="20dp"
+        android:contentDescription="Lanjutkan Video Terakhir"
+        android:src="@drawable/ic_play"
+        android:visibility="gone"
+        app:backgroundTint="@android:color/white"
+        app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Full"
+        app:tint="@android:color/black" />
 
 </androidx.coordinatorlayout.widget.CoordinatorLayout>

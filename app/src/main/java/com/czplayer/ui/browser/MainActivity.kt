@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -17,10 +19,12 @@ import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SearchView
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.czplayer.R
 import com.czplayer.core.autoskip.AutoSkipProfile
@@ -29,7 +33,10 @@ import com.czplayer.core.security.BiometricGuard
 import com.czplayer.core.security.PinManager
 import com.czplayer.data.repository.VideoItem
 import com.czplayer.databinding.ActivityMainBinding
+import com.czplayer.databinding.BottomSheetBrowserViewBinding
 import com.czplayer.ui.player.PlayerActivity
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import dagger.hilt.android.AndroidEntryPoint
@@ -47,6 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var folderAdapter: FolderAdapter
     private lateinit var videoAdapter: VideoAdapter
+    private var currentSpanCount = 1
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -83,8 +91,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         setupToolbar()
+        setupFilterChips()
         setupLists()
         setupPermissionCard()
+        setupFab()
         setupBackNavigation()
         observeState()
 
@@ -114,6 +124,10 @@ class MainActivity : AppCompatActivity() {
         })
         binding.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_view_sort -> {
+                    showViewAndSortSheet()
+                    true
+                }
                 R.id.action_open_file -> {
                     openVideoLauncher.launch(arrayOf("video/*", "application/x-matroska"))
                     true
@@ -135,6 +149,30 @@ class MainActivity : AppCompatActivity() {
         }
         binding.toolbar.setNavigationOnClickListener {
             viewModel.selectFolder(null)
+        }
+    }
+
+    private fun setupFilterChips() {
+        binding.chipFilterAll.setOnClickListener { viewModel.setFilter(BrowserFilter.ALL) }
+        binding.chipFilterNew.setOnClickListener { viewModel.setFilter(BrowserFilter.NEW_ONLY) }
+        binding.chipFilterPbf.setOnClickListener { viewModel.setFilter(BrowserFilter.HAS_PBF) }
+        binding.chipFilterSub.setOnClickListener { viewModel.setFilter(BrowserFilter.HAS_SUB) }
+    }
+
+    private fun updateFilterChipsUi(active: BrowserFilter) {
+        val map = listOf(
+            BrowserFilter.ALL to binding.chipFilterAll,
+            BrowserFilter.NEW_ONLY to binding.chipFilterNew,
+            BrowserFilter.HAS_PBF to binding.chipFilterPbf,
+            BrowserFilter.HAS_SUB to binding.chipFilterSub
+        )
+        val primary = ContextCompat.getColor(this, R.color.cz_primary)
+        val secondary = ContextCompat.getColor(this, R.color.cz_text_secondary)
+        map.forEach { (filter, view) ->
+            val selected = filter == active
+            view.setBackgroundResource(if (selected) R.drawable.bg_chip_selected else R.drawable.bg_chip_unselected)
+            view.setTextColor(if (selected) primary else secondary)
+            view.setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
     }
 
@@ -161,10 +199,27 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val intent = Intent(
                     Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:$packageName")
+                    "package:$packageName".toUri()
                 )
                 allFilesLauncher.launch(intent)
             }
+        }
+    }
+
+    private fun setupFab() {
+        binding.fabResumePlay.setOnClickListener {
+            val video = viewModel.uiState.value.lastPlayedVideo ?: return@setOnClickListener
+            val folderVideos = viewModel.uiState.value.folders
+                .firstOrNull { it.folderPath == video.folderPath }
+                ?.videos
+                ?: listOf(video)
+            val idx = folderVideos.indexOfFirst { it.uri == video.uri }.coerceAtLeast(0)
+            val resumeMs = if (video.lastPositionMs > 5_000L && video.durationMs > 0L && video.lastPositionMs < video.durationMs - 5_000L) {
+                video.lastPositionMs
+            } else {
+                0L
+            }
+            launchPlayer(video.uri, video.filePath, video.displayName, resumeMs, folderVideos, idx)
         }
     }
 
@@ -181,6 +236,16 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun ensureLayoutManagerSpan(span: Int) {
+        if (currentSpanCount == span) return
+        currentSpanCount = span
+        binding.rvBrowser.layoutManager = if (span > 1) {
+            GridLayoutManager(this, span)
+        } else {
+            LinearLayoutManager(this)
+        }
+    }
+
     private fun observeState() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -189,15 +254,35 @@ class MainActivity : AppCompatActivity() {
                     binding.cardStoragePermission.isVisible =
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()
 
+                    updateFilterChipsUi(state.activeFilter)
+                    binding.fabResumePlay.isVisible = state.lastPlayedVideo != null
+
+                    val viewSortItem = binding.toolbar.menu.findItem(R.id.action_view_sort)
+                    viewSortItem?.setIcon(
+                        if (state.layoutMode == BrowserLayoutMode.GRID && state.viewMode == BrowserViewMode.FOLDERS && state.currentFolder == null) {
+                            R.drawable.ic_list
+                        } else {
+                            R.drawable.ic_grid
+                        }
+                    )
+
                     val folder = state.currentFolder
-                    if (folder == null) {
-                        binding.toolbar.title = "czPlayer"
+                    val showFolderList = state.viewMode == BrowserViewMode.FOLDERS && folder == null
+
+                    if (showFolderList) {
+                        binding.toolbar.title = "Folders"
                         binding.toolbar.subtitle = if (state.folders.isNotEmpty()) {
-                            "${state.folders.size} folder video"
+                            "${state.folders.size} folder"
                         } else {
                             null
                         }
                         binding.toolbar.navigationIcon = null
+
+                        val isGrid = state.layoutMode == BrowserLayoutMode.GRID
+                        ensureLayoutManagerSpan(if (isGrid) 3 else 1)
+                        folderAdapter.isGridMode = isGrid
+                        folderAdapter.highlightedFolderPath = state.lastPlayedFolderPath
+
                         if (binding.rvBrowser.adapter !== folderAdapter) {
                             binding.rvBrowser.adapter = folderAdapter
                         }
@@ -205,13 +290,23 @@ class MainActivity : AppCompatActivity() {
                         folderAdapter.submitList(foldersToShow)
                         binding.tvEmpty.isVisible = !state.isLoading && foldersToShow.isEmpty()
                     } else {
-                        binding.toolbar.title = folder.folderName
-                        binding.toolbar.subtitle = "${folder.videos.size} video"
-                        binding.toolbar.setNavigationIcon(R.drawable.ic_back)
+                        if (folder != null) {
+                            binding.toolbar.title = folder.folderName
+                            binding.toolbar.subtitle = "${folder.videos.size} video"
+                            binding.toolbar.setNavigationIcon(R.drawable.ic_back)
+                        } else {
+                            binding.toolbar.title = "Semua Video"
+                            val totalCount = state.folders.sumOf { it.videos.size }
+                            binding.toolbar.subtitle = if (totalCount > 0) "$totalCount video" else null
+                            binding.toolbar.navigationIcon = null
+                        }
+
+                        ensureLayoutManagerSpan(1)
+                        videoAdapter.highlightedVideoUri = state.lastPlayedUriString
                         if (binding.rvBrowser.adapter !== videoAdapter) {
                             binding.rvBrowser.adapter = videoAdapter
                         }
-                        val videosToShow = state.filteredCurrentVideos
+                        val videosToShow = state.filteredVideos
                         videoAdapter.submitList(videosToShow)
                         binding.tvEmpty.isVisible = !state.isLoading && videosToShow.isEmpty()
                     }
@@ -220,23 +315,122 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showViewAndSortSheet() {
+        val dialog = BottomSheetDialog(this)
+        val sheet = BottomSheetBrowserViewBinding.inflate(layoutInflater)
+        dialog.setContentView(sheet.root)
+
+        fun renderSelection() {
+            val s = viewModel.uiState.value
+            applyChipStyle(sheet.optViewFolders, s.viewMode == BrowserViewMode.FOLDERS)
+            applyChipStyle(sheet.optViewFiles, s.viewMode == BrowserViewMode.ALL_VIDEOS)
+            applyChipStyle(sheet.optLayoutList, s.layoutMode == BrowserLayoutMode.LIST)
+            applyChipStyle(sheet.optLayoutGrid, s.layoutMode == BrowserLayoutMode.GRID)
+
+            applyChipStyle(sheet.optSortTitle, s.sortBy == BrowserSortBy.TITLE)
+            applyChipStyle(sheet.optSortDate, s.sortBy == BrowserSortBy.DATE)
+            applyChipStyle(sheet.optSortSize, s.sortBy == BrowserSortBy.SIZE)
+            applyChipStyle(sheet.optSortDuration, s.sortBy == BrowserSortBy.DURATION)
+            applyChipStyle(sheet.optSortRes, s.sortBy == BrowserSortBy.RESOLUTION)
+
+            applyChipStyle(sheet.optOrderAsc, s.sortAscending)
+            applyChipStyle(sheet.optOrderDesc, !s.sortAscending)
+        }
+
+        sheet.optViewFolders.setOnClickListener {
+            viewModel.setViewMode(BrowserViewMode.FOLDERS)
+            renderSelection()
+        }
+        sheet.optViewFiles.setOnClickListener {
+            viewModel.setViewMode(BrowserViewMode.ALL_VIDEOS)
+            renderSelection()
+        }
+        sheet.optLayoutList.setOnClickListener {
+            viewModel.setLayoutMode(BrowserLayoutMode.LIST)
+            renderSelection()
+        }
+        sheet.optLayoutGrid.setOnClickListener {
+            viewModel.setLayoutMode(BrowserLayoutMode.GRID)
+            renderSelection()
+        }
+
+        sheet.optSortTitle.setOnClickListener {
+            viewModel.setSort(BrowserSortBy.TITLE, viewModel.uiState.value.sortAscending)
+            renderSelection()
+        }
+        sheet.optSortDate.setOnClickListener {
+            viewModel.setSort(BrowserSortBy.DATE, viewModel.uiState.value.sortAscending)
+            renderSelection()
+        }
+        sheet.optSortSize.setOnClickListener {
+            viewModel.setSort(BrowserSortBy.SIZE, viewModel.uiState.value.sortAscending)
+            renderSelection()
+        }
+        sheet.optSortDuration.setOnClickListener {
+            viewModel.setSort(BrowserSortBy.DURATION, viewModel.uiState.value.sortAscending)
+            renderSelection()
+        }
+        sheet.optSortRes.setOnClickListener {
+            viewModel.setSort(BrowserSortBy.RESOLUTION, viewModel.uiState.value.sortAscending)
+            renderSelection()
+        }
+
+        sheet.optOrderAsc.setOnClickListener {
+            viewModel.setSort(viewModel.uiState.value.sortBy, true)
+            renderSelection()
+        }
+        sheet.optOrderDesc.setOnClickListener {
+            viewModel.setSort(viewModel.uiState.value.sortBy, false)
+            renderSelection()
+        }
+
+        renderSelection()
+        dialog.setOnShowListener {
+            val bottomSheet = dialog.findViewById<android.view.View>(
+                com.google.android.material.R.id.design_bottom_sheet
+            ) ?: return@setOnShowListener
+            val behavior = BottomSheetBehavior.from(bottomSheet)
+            behavior.skipCollapsed = true
+            behavior.peekHeight = resources.displayMetrics.heightPixels
+            behavior.maxWidth = (560 * resources.displayMetrics.density).toInt()
+            behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        }
+        dialog.show()
+    }
+
+    private fun applyChipStyle(view: TextView, selected: Boolean) {
+        view.setBackgroundResource(if (selected) R.drawable.bg_chip_selected else R.drawable.bg_chip_unselected)
+        view.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (selected) R.color.cz_primary else R.color.cz_text_secondary
+            )
+        )
+        view.setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+    }
+
     private fun handleVideoClicked(video: VideoItem) {
-        val currentFolderVideos = viewModel.uiState.value.currentFolder?.videos ?: listOf(video)
-        val index = currentFolderVideos.indexOfFirst { it.uri == video.uri }.coerceAtLeast(0)
+        val state = viewModel.uiState.value
+        val playlist = if (state.currentFolder != null) {
+            state.currentFolder!!.videos
+        } else {
+            state.filteredVideos.ifEmpty { listOf(video) }
+        }
+        val index = playlist.indexOfFirst { it.uri == video.uri }.coerceAtLeast(0)
 
         if (video.lastPositionMs > 5_000L && video.durationMs > 0L && video.lastPositionMs < video.durationMs - 5_000L) {
             MaterialAlertDialogBuilder(this)
                 .setTitle(video.displayName)
                 .setMessage("Lanjutkan pemutaran dari posisi terakhir?")
                 .setPositiveButton("Lanjutkan") { _, _ ->
-                    launchPlayer(video.uri, video.filePath, video.displayName, video.lastPositionMs, currentFolderVideos, index)
+                    launchPlayer(video.uri, video.filePath, video.displayName, video.lastPositionMs, playlist, index)
                 }
                 .setNegativeButton("Mulai Awal") { _, _ ->
-                    launchPlayer(video.uri, video.filePath, video.displayName, 0L, currentFolderVideos, index)
+                    launchPlayer(video.uri, video.filePath, video.displayName, 0L, playlist, index)
                 }
                 .show()
         } else {
-            launchPlayer(video.uri, video.filePath, video.displayName, 0L, currentFolderVideos, index)
+            launchPlayer(video.uri, video.filePath, video.displayName, 0L, playlist, index)
         }
     }
 
@@ -302,9 +496,11 @@ class MainActivity : AppCompatActivity() {
         container.addView(swBlurMute)
         container.addView(swBiometric)
 
+        val scroll = ScrollView(this).apply { addView(container) }
+
         MaterialAlertDialogBuilder(this)
             .setTitle("Pengaturan Auto-Skip (.pbf) & PIN")
-            .setView(container)
+            .setView(scroll)
             .setPositiveButton("Simpan") { _, _ ->
                 settings = settings.copy(
                     enabled = swEnabled.isChecked,

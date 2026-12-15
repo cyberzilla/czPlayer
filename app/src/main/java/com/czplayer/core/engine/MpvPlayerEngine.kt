@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 import kotlin.math.ln
 
 sealed interface EngineEvent {
@@ -86,6 +87,11 @@ class MpvPlayerEngine @Inject constructor(
     @Volatile private var userManuallyMuted: Boolean = false
     @Volatile private var externalCues: List<SubtitleCue> = emptyList()
     private val tickerInFlight = AtomicBoolean(false)
+    private val previewQueued = AtomicBoolean(false)
+    @Volatile private var isUserScrubbing: Boolean = false
+    @Volatile private var pendingPreviewSeekMs: Long = -1L
+    @Volatile private var seekGuardTargetMs: Long = -1L
+    @Volatile private var seekGuardUntilWallMs: Long = 0L
     private val evalLock = Any()
     private var tickerJob: Job? = null
     private var curtainTimeoutJob: Job? = null
@@ -267,6 +273,9 @@ class MpvPlayerEngine @Inject constructor(
         currentFilePath = filePath
         pendingResumeMs = startPositionMs
         pendingResumeIsDecoderReload = preserveSessionState
+        pendingPreviewSeekMs = -1L
+        seekGuardTargetMs = -1L
+        seekGuardUntilWallMs = 0L
         lastErrorLog = null
 
         if (!preserveSessionState) {
@@ -399,10 +408,46 @@ class MpvPlayerEngine @Inject constructor(
 
         val targetSec = targetMs / 1000.0
         val mode = if (exact) "absolute+exact" else "absolute"
+        pendingPreviewSeekMs = -1L
+        seekGuardTargetMs = targetMs
+        seekGuardUntilWallMs = System.currentTimeMillis() + 700L
         mpvExecutor.execute {
             mpv?.command(arrayOf("seek", "%.3f".format(Locale.US, targetSec), mode))
         }
         _state.update { it.copy(positionMs = targetMs, isEnded = false) }
+    }
+
+    fun setUserScrubbing(scrubbing: Boolean) {
+        isUserScrubbing = scrubbing
+        if (!scrubbing) {
+            pendingPreviewSeekMs = -1L
+        }
+    }
+
+    /**
+     * Coalesced keyframe preview seek used while user drags the slider or swipes horizontally.
+     * Skips frames inside Strict Mode skip zones to avoid leaking censored content.
+     */
+    fun scrubPreview(rawTargetMs: Long) {
+        val dur = _state.value.durationMs
+        val targetMs = if (dur > 0L) rawTargetMs.coerceIn(0L, dur) else rawTargetMs.coerceAtLeast(0L)
+        if (autoSkipController.shouldDisableScrubbingPreviewAt(targetMs)) {
+            return
+        }
+        seekGuardTargetMs = targetMs
+        seekGuardUntilWallMs = System.currentTimeMillis() + 500L
+        pendingPreviewSeekMs = targetMs
+        _state.update { it.copy(positionMs = targetMs) }
+
+        if (previewQueued.compareAndSet(false, true)) {
+            mpvExecutor.execute {
+                previewQueued.set(false)
+                val ms = pendingPreviewSeekMs
+                if (ms >= 0L) {
+                    mpv?.command(arrayOf("seek", "%.3f".format(Locale.US, ms / 1000.0), "absolute+keyframes"))
+                }
+            }
+        }
     }
 
     fun seekRelative(deltaMs: Long) {
@@ -664,6 +709,7 @@ class MpvPlayerEngine @Inject constructor(
                         try {
                             val livePosMs = (mpv?.getPropertyDouble("time-pos")?.times(1000.0))?.toLong()
                                 ?: _state.value.positionMs
+                            if (isStalePreSeekPosition(livePosMs)) return@execute
                             scope.launch {
                                 val latest = _state.value
                                 if (latest.isLoaded && latest.isPlaying) {
@@ -681,6 +727,7 @@ class MpvPlayerEngine @Inject constructor(
     }
 
     private fun evaluateAutoSkipAndAbRepeat(posMs: Long, durationMs: Long, speed: Float) {
+        if (isUserScrubbing) return
         synchronized(evalLock) {
             val s = _state.value
             val abA = s.abRepeatStartMs
@@ -881,6 +928,11 @@ class MpvPlayerEngine @Inject constructor(
                     curtainTimeoutJob?.cancel()
                     curtainTimeoutJob = null
                 }
+                val restartPosMs = ((mpv?.getPropertyDouble("time-pos") ?: -1.0) * 1000.0).toLong()
+                if (seekGuardTargetMs < 0L || (restartPosMs >= 0L && abs(restartPosMs - seekGuardTargetMs) <= 1_500L)) {
+                    seekGuardUntilWallMs = 0L
+                    seekGuardTargetMs = -1L
+                }
                 autoSkipController.onSeekCompleted()
                 _state.update {
                     it.copy(
@@ -951,10 +1003,25 @@ class MpvPlayerEngine @Inject constructor(
         _events.tryEmit(EngineEvent.Error(msg))
     }
 
+    private fun isStalePreSeekPosition(posMs: Long): Boolean {
+        val guardUntil = seekGuardUntilWallMs
+        val target = seekGuardTargetMs
+        if (target < 0L || System.currentTimeMillis() >= guardUntil) {
+            return false
+        }
+        if (abs(posMs - target) <= 1_200L) {
+            seekGuardUntilWallMs = 0L
+            seekGuardTargetMs = -1L
+            return false
+        }
+        return true
+    }
+
     override fun eventProperty(property: String, value: Double) {
         when (property) {
             "time-pos" -> {
                 val posMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                if (isStalePreSeekPosition(posMs)) return
                 _state.update { it.copy(positionMs = posMs) }
                 val s = _state.value
                 if (s.isLoaded) {

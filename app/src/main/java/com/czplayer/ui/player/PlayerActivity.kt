@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Rational
 import android.view.OrientationEventListener
@@ -28,17 +29,21 @@ import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -125,6 +130,15 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private var activeExternalSubPath: String? = null
     private var siblingSubFiles: List<ExternalSubtitleFile> = emptyList()
     private var manualSubUri: Uri? = null
+
+    private enum class DrawerMode {
+        NONE, SUBTITLE, AUDIO, DECODER, MORE, SPEED
+    }
+
+    private var activeDrawerMode = DrawerMode.NONE
+    private var shortcutsExpanded = true
+    private var lastPreviewScrubWallMs = 0L
+    private var lastDrawerStateKey: Any? = null
 
     private var isHudVisible = true
     private var isSeekingUser = false
@@ -223,6 +237,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         registerPipReceiver()
         bindPlayerService()
         setupControls()
+        setupDrawerAndBackHandler()
+        applyWindowInsetsPadding()
         setupGestures()
         observeEngine()
 
@@ -282,6 +298,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
+            closeSideDrawer()
             setHudVisible(false)
             binding.gestureOverlay.isVisible = false
             binding.btnUnlockCorner.isVisible = false
@@ -336,6 +353,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
 
     override fun getEditorDurationMs(): Long = engine.state.value.durationMs
 
+    override fun isEditorPlaying(): Boolean = engine.state.value.isPlaying
+
     override fun getEditorZones(): List<SkipZone> = currentSkipZones
 
     override fun getEditorSourceDescription(): String = when (val s = currentPbfSource) {
@@ -343,6 +362,18 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         is PbfStorageSource.SafDocument -> "SAF Document: ${s.uri.lastPathSegment ?: "terhubung"}"
         is PbfStorageSource.InternalSidecar -> "Internal Sidecar Cache (read-only fallback)"
         null -> "Belum ada file .pbf (akan dibuat saat disimpan)"
+    }
+
+    override fun onEditorTogglePlayPause() {
+        engine.togglePlayPause()
+    }
+
+    override fun onEditorSeekTo(positionMs: Long) {
+        engine.seekTo(positionMs, isUserGesture = false, exact = true)
+    }
+
+    override fun onEditorScrubPreview(positionMs: Long) {
+        engine.scrubPreview(positionMs)
     }
 
     override fun onEditorSaveZones(updatedZones: List<SkipZone>) {
@@ -410,6 +441,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         currentUri = uri
         currentFilePath = filePath
         backgroundPlayEnabled = engine.backgroundPlayEnabled
+        updateBgPlayShortcutUi()
         currentDisplayName = title?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "Video"
         binding.tvVideoTitle.text = currentDisplayName
         currentSkipZones = autoSkipController.getAllZones()
@@ -611,20 +643,18 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     private fun setupControls() {
         binding.btnBack.setOnClickListener { finish() }
 
-        binding.btnDecoder.setOnClickListener {
-            val modes = DecoderMode.entries.toTypedArray()
-            val labels = modes.map { it.displayName }.toTypedArray()
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Mode Dekoder")
-                .setItems(labels) { _, which ->
-                    engine.setDecoderMode(modes[which])
-                }
-                .show()
-        }
-
-        binding.btnAudioTrack.setOnClickListener { showTrackDialog(TrackType.AUDIO, "Pilih Trek Audio") }
-        binding.btnSubtitle.setOnClickListener { showSubtitleMenu() }
+        binding.btnDecoder.setOnClickListener { openSideDrawer(DrawerMode.DECODER) }
+        binding.btnAudioTrack.setOnClickListener { openSideDrawer(DrawerMode.AUDIO) }
+        binding.btnSubtitle.setOnClickListener { openSideDrawer(DrawerMode.SUBTITLE) }
         binding.btnEqualizer.setOnClickListener { showEqualizerDialog() }
+
+        binding.btnQuickSpeed.setOnClickListener { openSideDrawer(DrawerMode.SPEED) }
+        binding.btnQuickBgPlay.setOnClickListener { toggleBackgroundPlay() }
+        binding.btnToggleShortcuts.setOnClickListener {
+            shortcutsExpanded = !shortcutsExpanded
+            updateShortcutsVisibility()
+            scheduleHudAutoHide()
+        }
 
         binding.btnAutoSkipPill.setOnClickListener {
             guardIfStrictProtected("Pengaturan Auto-Skip (.pbf)") {
@@ -651,7 +681,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             }
         }
 
-        binding.btnMore.setOnClickListener { showMoreMenu() }
+        binding.btnMore.setOnClickListener { openSideDrawer(DrawerMode.MORE) }
 
         binding.btnPlayPause.setOnClickListener {
             engine.togglePlayPause()
@@ -726,35 +756,29 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             engine.undoLastSkip()
         }
 
-        binding.seekBar.max = SkipMarkerSeekBar.SEEK_BAR_MAX
-        binding.seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    val dur = engine.state.value.durationMs
-                    val target = (dur * (progress / SkipMarkerSeekBar.SEEK_BAR_MAX.toDouble())).toLong()
-                    binding.tvCurrentTime.text = formatTime(target)
-                    if (autoSkipController.shouldDisableScrubbingPreviewAt(target)) {
-                        showCenterHud("Seek", "${formatTime(target)} (Sensor)")
-                    } else {
-                        showCenterHud("Seek", formatTime(target))
-                    }
+        binding.seekBar.onScrubStart = {
+            isSeekingUser = true
+            engine.setUserScrubbing(true)
+            hudAutoHideJob?.cancel()
+        }
+        binding.seekBar.onScrubChanged = { target, fromUser ->
+            if (fromUser) {
+                binding.tvCurrentTime.text = formatTime(target)
+                if (autoSkipController.shouldDisableScrubbingPreviewAt(target)) {
+                    showCenterHud("Seek", "${formatTime(target)} (Sensor)")
+                } else {
+                    showCenterHud("Seek", formatTime(target))
+                    maybeScrubPreview(target)
                 }
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                isSeekingUser = true
-                hudAutoHideJob?.cancel()
-            }
-
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                isSeekingUser = false
-                val dur = engine.state.value.durationMs
-                val target = (dur * ((seekBar?.progress ?: 0) / SkipMarkerSeekBar.SEEK_BAR_MAX.toDouble())).toLong()
-                engine.seekTo(target, isUserGesture = true, exact = false)
-                hideCenterHudSoon()
-                scheduleHudAutoHide()
-            }
-        })
+        }
+        binding.seekBar.onScrubStop = { target ->
+            isSeekingUser = false
+            engine.setUserScrubbing(false)
+            engine.seekTo(target, isUserGesture = true, exact = true)
+            hideCenterHudSoon()
+            scheduleHudAutoHide()
+        }
     }
 
     private fun setupGestures() {
@@ -833,6 +857,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
             override fun onHorizontalSeekStart() {
                 seekStartPositionMs = engine.state.value.positionMs
                 isSeekingUser = true
+                engine.setUserScrubbing(true)
             }
 
             override fun onHorizontalSeekDelta(deltaMs: Long) {
@@ -840,14 +865,22 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                 val target = (seekStartPositionMs + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
                 val sign = if (deltaMs >= 0) "+" else "-"
                 val deltaText = "$sign${formatTime(kotlin.math.abs(deltaMs))}"
-                showCenterHud(formatTime(target), deltaText)
+                binding.tvCurrentTime.text = formatTime(target)
+                binding.seekBar.setPreviewPositionMs(target, dur)
+                if (autoSkipController.shouldDisableScrubbingPreviewAt(target)) {
+                    showCenterHud("${formatTime(target)} (Sensor)", deltaText)
+                } else {
+                    showCenterHud(formatTime(target), deltaText)
+                    maybeScrubPreview(target)
+                }
             }
 
             override fun onHorizontalSeekEnd(commitDeltaMs: Long) {
                 isSeekingUser = false
+                engine.setUserScrubbing(false)
                 val dur = engine.state.value.durationMs
                 val target = (seekStartPositionMs + commitDeltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
-                engine.seekTo(target, isUserGesture = true)
+                engine.seekTo(target, isUserGesture = true, exact = true)
             }
 
             override fun onZoomPanChanged(scale: Float, panX: Float, panY: Float) {
@@ -921,19 +954,16 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                             else -> state.decoderMode.displayName
                         }
                         binding.btnDecoder.text = decoderLabel
+                        binding.btnQuickSpeed.text = formatSpeedLabel(state.playbackSpeed)
                         binding.btnPlayPause.setImageResource(
                             if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play
                         )
                         binding.tvTotalTime.text = formatTime(state.durationMs)
                         if (!isSeekingUser) {
                             binding.tvCurrentTime.text = formatTime(state.positionMs)
-                            val progress = if (state.durationMs > 0L) {
-                                ((state.positionMs.toDouble() / state.durationMs.toDouble()) * SkipMarkerSeekBar.SEEK_BAR_MAX.toDouble()).toInt()
-                            } else {
-                                0
-                            }
-                            binding.seekBar.progress = progress.coerceIn(0, SkipMarkerSeekBar.SEEK_BAR_MAX)
+                            binding.seekBar.setProgressMs(state.positionMs, state.durationMs)
                         }
+                        binding.seekBar.setAbRepeatMarkers(state.abRepeatStartMs, state.abRepeatEndMs)
 
                         val activeZones = autoSkipController.getActiveZones()
                         val showMarkers = autoSkipController.shouldShowSeekbarMarkers()
@@ -948,6 +978,8 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
                             )
                             updateAutoSkipPillUi()
                         }
+
+                        refreshOpenDrawerIfNeeded(state)
 
                         binding.blackoutCurtain.isVisible = state.zoneOverlay.isCurtainActive
 
@@ -994,79 +1026,317 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         }
     }
 
-    // --- Dialogs & Menus ---
+    // --- Side Drawers & Dialogs ---
 
-    private fun showTrackDialog(type: TrackType, title: String) {
-        val tracks = engine.state.value.tracks.filter { it.type == type }
-        val items = mutableListOf("Nonaktif / Mati")
-        tracks.forEach { t ->
-            val desc = buildString {
-                append(t.title.ifBlank { "Trek #${t.id}" })
-                t.language?.let { append(" [$it]") }
-                t.codec?.let { append(" ($it)") }
-                if (t.isForced) append(" *Forced")
-                if (t.isSelected) append(" ✓")
-            }
-            items += desc
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(title)
-            .setItems(items.toTypedArray()) { _, which ->
-                if (which == 0) {
-                    engine.selectTrack(type, null)
+    private fun setupDrawerAndBackHandler() {
+        binding.sideDrawerScrim.setOnClickListener { closeSideDrawer() }
+        binding.btnCloseDrawer.setOnClickListener { closeSideDrawer() }
+        updateShortcutsVisibility()
+        updateBgPlayShortcutUi()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (activeDrawerMode != DrawerMode.NONE) {
+                    closeSideDrawer()
                 } else {
-                    engine.selectTrack(type, tracks[which - 1].id)
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
                 }
             }
-            .show()
+        })
     }
 
-    private fun showSubtitleMenu() {
-        val s = engine.state.value
-        val style = s.subtitleStyle
-        val options = arrayOf(
-            "Pilih Trek Subtitle",
-            "Muat File Subtitle (.srt/.ass/.vtt)",
-            "Ukuran, Posisi & Gaya Subtitle (Font ${style.fontSize}, ${ (style.fontSizeScale * 100).toInt() }%)",
-            "Perkecil Font (-4) • Sekarang: ${style.fontSize}",
-            "Perbesar Font (+4) • Sekarang: ${style.fontSize}",
-            "Tampilkan / Sembunyikan (${if (s.subtitleVisible) "Aktif" else "Mati"})",
-            "Sinkronisasi -0.1 detik (Saat ini: ${s.subtitleDelayMs}ms)",
-            "Sinkronisasi +0.1 detik (Saat ini: ${s.subtitleDelayMs}ms)",
-            "Encoding Karakter ($selectedSubtitleCharset)"
-        )
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Subtitle")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> showTrackDialog(TrackType.SUBTITLE, "Pilih Trek Subtitle")
-                    1 -> attachSubtitleLauncher.launch(arrayOf("*/*"))
-                    2 -> showSubtitleStyleDialog()
-                    3 -> {
-                        val updated = style.copy(fontSize = (style.fontSize - 4).coerceAtLeast(16))
-                        engine.setSubtitleStyle(updated)
-                        pinManager.saveSubtitleStyle(updated)
-                        Toast.makeText(this, "Ukuran font: ${updated.fontSize}", Toast.LENGTH_SHORT).show()
-                    }
-                    4 -> {
-                        val updated = style.copy(fontSize = (style.fontSize + 4).coerceAtMost(64))
-                        engine.setSubtitleStyle(updated)
-                        pinManager.saveSubtitleStyle(updated)
-                        Toast.makeText(this, "Ukuran font: ${updated.fontSize}", Toast.LENGTH_SHORT).show()
-                    }
-                    5 -> engine.setSubtitleVisible(!s.subtitleVisible)
-                    6 -> {
-                        engine.setSubtitleDelayMs(s.subtitleDelayMs - 100L)
-                        Toast.makeText(this, "Sync: ${s.subtitleDelayMs - 100L}ms", Toast.LENGTH_SHORT).show()
-                    }
-                    7 -> {
-                        engine.setSubtitleDelayMs(s.subtitleDelayMs + 100L)
-                        Toast.makeText(this, "Sync: ${s.subtitleDelayMs + 100L}ms", Toast.LENGTH_SHORT).show()
-                    }
-                    8 -> showCharsetDialog()
+    private fun applyWindowInsetsPadding() {
+        val density = resources.displayMetrics.density
+        val baseHPad = (12 * density).toInt()
+        val baseTopPad = (10 * density).toInt()
+        val baseBottomPad = (10 * density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(binding.playerRoot) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.navigationBars()
+            )
+            binding.topHud.updatePadding(
+                left = baseHPad + bars.left,
+                right = baseHPad + bars.right,
+                top = baseTopPad + bars.top
+            )
+            binding.bottomHud.updatePadding(
+                left = baseHPad + bars.left,
+                right = baseHPad + bars.right,
+                bottom = baseBottomPad + bars.bottom
+            )
+            binding.sideDrawerPanel.updatePadding(
+                top = (14 * density).toInt() + bars.top,
+                bottom = (14 * density).toInt() + bars.bottom,
+                right = (16 * density).toInt() + bars.right
+            )
+            insets
+        }
+    }
+
+    private fun maybeScrubPreview(targetMs: Long) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPreviewScrubWallMs >= 90L) {
+            lastPreviewScrubWallMs = now
+            engine.scrubPreview(targetMs)
+        }
+    }
+
+    private fun openSideDrawer(mode: DrawerMode) {
+        val wasClosed = activeDrawerMode == DrawerMode.NONE
+        activeDrawerMode = mode
+        lastDrawerStateKey = null
+        hudAutoHideJob?.cancel()
+        renderSideDrawer(mode)
+
+        if (wasClosed) {
+            binding.sideDrawerScrim.alpha = 0f
+            binding.sideDrawerScrim.isVisible = true
+            binding.sideDrawerPanel.translationX = 320f * resources.displayMetrics.density
+            binding.sideDrawerScrim.animate().alpha(1f).setDuration(170L).start()
+            binding.sideDrawerPanel.animate().translationX(0f).setDuration(200L).start()
+        }
+    }
+
+    private fun closeSideDrawer() {
+        if (activeDrawerMode == DrawerMode.NONE) return
+        activeDrawerMode = DrawerMode.NONE
+        lastDrawerStateKey = null
+        binding.sideDrawerScrim.animate().alpha(0f).setDuration(150L).start()
+        binding.sideDrawerPanel.animate()
+            .translationX(320f * resources.displayMetrics.density)
+            .setDuration(170L)
+            .withEndAction {
+                if (activeDrawerMode == DrawerMode.NONE) {
+                    binding.sideDrawerScrim.isVisible = false
                 }
             }
-            .show()
+            .start()
+        if (isHudVisible) scheduleHudAutoHide()
+    }
+
+    private fun refreshOpenDrawerIfNeeded(state: com.czplayer.core.engine.EnginePlaybackState) {
+        if (activeDrawerMode == DrawerMode.NONE) return
+        val key = listOf(
+            activeDrawerMode,
+            state.tracks,
+            state.subtitleDelayMs,
+            state.subtitleVisible,
+            state.subtitleStyle,
+            state.decoderMode,
+            state.activeHwdec,
+            state.playbackSpeed,
+            state.boostVolumePercent,
+            state.equalizerEnabled,
+            state.aspectRatioMode,
+            selectedSubtitleCharset,
+            backgroundPlayEnabled,
+            shortcutsExpanded,
+            notchFillEnabled
+        )
+        if (key != lastDrawerStateKey) {
+            lastDrawerStateKey = key
+            renderSideDrawer(activeDrawerMode)
+        }
+    }
+
+    private fun renderSideDrawer(mode: DrawerMode) {
+        val state = engine.state.value
+        val container = binding.drawerContentContainer
+        binding.tvDrawerSubtitle.isVisible = false
+
+        when (mode) {
+            DrawerMode.NONE -> Unit
+            DrawerMode.SUBTITLE -> {
+                binding.tvDrawerTitle.text = "Subtitle"
+                PlayerSideDrawerHelper.renderSubtitleDrawer(
+                    context = this,
+                    container = container,
+                    state = state,
+                    selectedCharset = selectedSubtitleCharset,
+                    onSelectTrack = { id ->
+                        engine.selectTrack(TrackType.SUBTITLE, id)
+                        closeSideDrawer()
+                    },
+                    onOpenExternalSub = {
+                        closeSideDrawer()
+                        attachSubtitleLauncher.launch(arrayOf("*/*"))
+                    },
+                    onOpenStyleDialog = {
+                        closeSideDrawer()
+                        showSubtitleStyleDialog()
+                    },
+                    onAdjustDelayMs = { delta ->
+                        val next = state.subtitleDelayMs + delta
+                        engine.setSubtitleDelayMs(next)
+                    },
+                    onOpenCharset = {
+                        closeSideDrawer()
+                        showCharsetDialog()
+                    },
+                    onToggleVisible = { visible ->
+                        engine.setSubtitleVisible(visible)
+                    }
+                )
+            }
+            DrawerMode.AUDIO -> {
+                binding.tvDrawerTitle.text = "Trek Audio"
+                PlayerSideDrawerHelper.renderAudioDrawer(
+                    context = this,
+                    container = container,
+                    state = state,
+                    onSelectTrack = { id ->
+                        engine.selectTrack(TrackType.AUDIO, id)
+                        closeSideDrawer()
+                    },
+                    onOpenEqualizer = {
+                        closeSideDrawer()
+                        showEqualizerDialog()
+                    },
+                    onResetBoost = {
+                        engine.setBoostVolumePercent(100)
+                        Toast.makeText(this, "Audio Boost direset ke 100%", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+            DrawerMode.DECODER -> {
+                binding.tvDrawerTitle.text = "Mode Dekoder"
+                binding.tvDrawerSubtitle.isVisible = true
+                binding.tvDrawerSubtitle.text = "Pilih engine hardware/software"
+                PlayerSideDrawerHelper.renderDecoderDrawer(
+                    context = this,
+                    container = container,
+                    state = state,
+                    onSelectDecoder = { chosen ->
+                        engine.setDecoderMode(chosen)
+                        closeSideDrawer()
+                    }
+                )
+            }
+            DrawerMode.SPEED -> {
+                binding.tvDrawerTitle.text = "Kecepatan Pemutaran"
+                PlayerSideDrawerHelper.renderSpeedDrawer(
+                    context = this,
+                    container = container,
+                    currentSpeed = state.playbackSpeed,
+                    onSelectSpeed = { sp ->
+                        engine.setPlaybackSpeed(sp)
+                        closeSideDrawer()
+                    }
+                )
+            }
+            DrawerMode.MORE -> {
+                binding.tvDrawerTitle.text = "Menu Pemutar"
+                val items = listOf(
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_aspect, "Aspek\n(${state.aspectRatioMode.displayName})") {
+                        val all = AspectRatioMode.entries
+                        val next = all[(all.indexOf(engine.state.value.aspectRatioMode) + 1) % all.size]
+                        engine.setAspectRatioMode(next)
+                        showCenterHud("Aspek Rasio", next.displayName)
+                        hideCenterHudSoon()
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_skip_next, "Kecepatan\n(${formatSpeedLabel(state.playbackSpeed)})") {
+                        openSideDrawer(DrawerMode.SPEED)
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_bookmark, "Editor .PBF", highlighted = currentSkipZones.isNotEmpty()) {
+                        closeSideDrawer()
+                        guardIfStrictProtected("Buka Editor .pbf") {
+                            PbfEditorBottomSheet().show(supportFragmentManager, "pbf_editor")
+                        }
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_shield, "Auto-Skip\n(${autoSkipController.getActiveZones().size})") {
+                        closeSideDrawer()
+                        guardIfStrictProtected("Pengaturan Auto-Skip (.pbf)") {
+                            showQuickAutoSkipDialog()
+                        }
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_equalizer, "Equalizer", highlighted = state.equalizerEnabled) {
+                        closeSideDrawer()
+                        showEqualizerDialog()
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_repeat, "A-B Repeat", highlighted = state.abRepeatStartMs != null) {
+                        closeSideDrawer()
+                        showAbRepeatDialog()
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_timer, "Sleep Timer") {
+                        closeSideDrawer()
+                        showSleepTimerDialog()
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_edit, "Muat .PBF") {
+                        closeSideDrawer()
+                        attachPbfLauncher.launch(arrayOf("*/*"))
+                    },
+                    PlayerSideDrawerHelper.MoreGridItem(R.drawable.ic_rotate, "Putar Layar") {
+                        closeSideDrawer()
+                        binding.btnRotate.performClick()
+                    }
+                )
+                PlayerSideDrawerHelper.renderMoreDrawer(
+                    context = this,
+                    container = container,
+                    gridItems = items,
+                    backgroundPlayEnabled = backgroundPlayEnabled,
+                    shortcutsExpanded = shortcutsExpanded,
+                    notchFillEnabled = notchFillEnabled,
+                    onToggleBackgroundPlay = { enabled ->
+                        if (backgroundPlayEnabled != enabled) toggleBackgroundPlay()
+                    },
+                    onToggleShortcuts = { expanded ->
+                        shortcutsExpanded = expanded
+                        updateShortcutsVisibility()
+                    },
+                    onToggleNotchFill = { enabled ->
+                        notchFillEnabled = enabled
+                        applyCutoutMode()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun toggleBackgroundPlay() {
+        backgroundPlayEnabled = !backgroundPlayEnabled
+        updateBgPlayShortcutUi()
+        startService(
+            Intent(this, PlayerService::class.java).apply {
+                action = PlayerService.ACTION_SET_METADATA
+                putExtra(PlayerService.EXTRA_TITLE, currentDisplayName)
+                putExtra(PlayerService.EXTRA_BACKGROUND_PLAY, backgroundPlayEnabled)
+            }
+        )
+        Toast.makeText(
+            this,
+            "Background Play: ${if (backgroundPlayEnabled) "Aktif" else "Mati"}",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun updateBgPlayShortcutUi() {
+        binding.btnQuickBgPlay.setBackgroundResource(
+            if (backgroundPlayEnabled) R.drawable.bg_circle_shortcut_active else R.drawable.bg_circle_shortcut
+        )
+        binding.btnQuickBgPlay.setColorFilter(
+            ContextCompat.getColor(
+                this,
+                if (backgroundPlayEnabled) R.color.cz_primary else R.color.cz_text_primary
+            )
+        )
+    }
+
+    private fun updateShortcutsVisibility() {
+        binding.quickShortcutsGroup.isVisible = shortcutsExpanded
+        binding.btnToggleShortcuts.setImageResource(
+            if (shortcutsExpanded) R.drawable.ic_chevron_left else R.drawable.ic_chevron_right
+        )
+    }
+
+    private fun formatSpeedLabel(speed: Float): String {
+        val rounded = (speed * 100).roundToInt()
+        return when {
+            rounded % 100 == 0 -> "${rounded / 100}X"
+            rounded % 10 == 0 -> "${rounded / 100}.${(rounded % 100) / 10}X"
+            else -> "${speed}X"
+        }
     }
 
     private fun showCharsetDialog() {
@@ -1307,9 +1577,11 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         container.addView(swRange)
         container.addView(swBlurMute)
 
+        val scroll = ScrollView(this).apply { addView(container) }
+
         MaterialAlertDialogBuilder(this)
             .setTitle("Pengaturan Auto-Skip (.pbf)")
-            .setView(container)
+            .setView(scroll)
             .setPositiveButton("Terapkan") { _, _ ->
                 settings = settings.copy(
                     enabled = swEnabled.isChecked,
@@ -1421,59 +1693,6 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         }
     }
 
-    private fun showMoreMenu() {
-        val s = engine.state.value
-        val items = arrayOf(
-            "Kecepatan Pemutaran (${s.playbackSpeed}x)",
-            "A-B Repeat (${formatAbLabel(s.abRepeatStartMs, s.abRepeatEndMs)})",
-            "Sleep Timer",
-            "Background Play: ${if (backgroundPlayEnabled) "Aktif" else "Mati"}",
-            "Muat / Attach File .pbf Manual",
-            "Isi Area Notch / Cutout: ${if (notchFillEnabled) "Aktif" else "Mati"}"
-        )
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Opsi Tambahan")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> showSpeedDialog()
-                    1 -> showAbRepeatDialog()
-                    2 -> showSleepTimerDialog()
-                    3 -> {
-                        backgroundPlayEnabled = !backgroundPlayEnabled
-                        startService(
-                            Intent(this, PlayerService::class.java).apply {
-                                action = PlayerService.ACTION_SET_METADATA
-                                putExtra(PlayerService.EXTRA_TITLE, currentDisplayName)
-                                putExtra(PlayerService.EXTRA_BACKGROUND_PLAY, backgroundPlayEnabled)
-                            }
-                        )
-                        Toast.makeText(
-                            this,
-                            "Background Play: ${if (backgroundPlayEnabled) "Aktif" else "Mati"}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    4 -> attachPbfLauncher.launch(arrayOf("*/*"))
-                    5 -> {
-                        notchFillEnabled = !notchFillEnabled
-                        applyCutoutMode()
-                    }
-                }
-            }
-            .show()
-    }
-
-    private fun showSpeedDialog() {
-        val speeds = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f)
-        val labels = speeds.map { "${it}x" }.toTypedArray()
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Kecepatan Pemutaran")
-            .setItems(labels) { _, which ->
-                engine.setPlaybackSpeed(speeds[which])
-            }
-            .show()
-    }
-
     private fun showAbRepeatDialog() {
         val s = engine.state.value
         val pos = s.positionMs
@@ -1523,6 +1742,7 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
     }
 
     private fun applyLockMode(mode: LockMode) {
+        if (mode != LockMode.NONE) closeSideDrawer()
         binding.gestureOverlay.lockMode = mode
         when (mode) {
             LockMode.NONE -> {
@@ -1696,11 +1916,6 @@ class PlayerActivity : AppCompatActivity(), TextureView.SurfaceTextureListener, 
         val s = totalSec % 60L
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%02d:%02d", m, s)
-    }
-
-    private fun formatAbLabel(a: Long?, b: Long?): String {
-        if (a == null && b == null) return "Mati"
-        return "${a?.let { formatTime(it) } ?: "--"} → ${b?.let { formatTime(it) } ?: "--"}"
     }
 
     companion object {

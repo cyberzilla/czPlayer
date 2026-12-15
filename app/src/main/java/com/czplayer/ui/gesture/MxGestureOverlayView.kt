@@ -62,6 +62,7 @@ class MxGestureOverlayView @JvmOverloads constructor(
     private var downY = 0f
     private var lastX = 0f
     private var lastY = 0f
+    private var seekOriginX = 0f
     private var totalSeekDeltaMs = 0L
     private var wasMultiTouch = false
 
@@ -198,6 +199,8 @@ class MxGestureOverlayView @JvmOverloads constructor(
                     if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
                         activeDrag = classifyDrag(downX, downY, totalDx, totalDy)
                         if (activeDrag == ActiveDrag.SEEK) {
+                            seekOriginX = event.x
+                            totalSeekDeltaMs = 0L
                             listener?.onHorizontalSeekStart()
                         }
                     }
@@ -213,9 +216,9 @@ class MxGestureOverlayView @JvmOverloads constructor(
                         listener?.onVolumeOrBoostDelta(delta)
                     }
                     ActiveDrag.SEEK -> {
-                        // Full screen width = 90 seconds of scrubbing
-                        val deltaMs = ((dx / width.coerceAtLeast(1)) * 90_000f).toLong()
-                        totalSeekDeltaMs += deltaMs
+                        // Full screen width = 60 seconds of fine-grained scrubbing without incremental drift
+                        val totalSeekPx = event.x - seekOriginX
+                        totalSeekDeltaMs = ((totalSeekPx / width.coerceAtLeast(1)) * 60_000f).toLong()
                         listener?.onHorizontalSeekDelta(totalSeekDeltaMs)
                     }
                     ActiveDrag.PAN -> {

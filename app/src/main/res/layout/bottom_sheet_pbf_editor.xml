@@ -2,28 +2,54 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
+    android:layout_height="match_parent"
     android:background="@color/cz_surface_dark"
     android:orientation="vertical"
-    android:paddingHorizontal="16dp"
-    android:paddingTop="14dp"
-    android:paddingBottom="12dp">
+    android:paddingHorizontal="14dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="10dp">
 
-    <TextView
+    <!-- Header -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Editor Zona Skip (.pbf)"
-        android:textColor="@color/cz_text_primary"
-        android:textSize="17sp"
-        android:textStyle="bold" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
 
-    <TextView
-        android:id="@+id/tvPbfSourceStatus"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:textColor="@color/cz_text_secondary"
-        android:textSize="12sp" />
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Studio Zona Skip (.pbf)"
+                android:textColor="@color/cz_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvPbfSourceStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btnCloseEditor"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Tutup Editor"
+            android:src="@drawable/ic_close"
+            app:tint="@color/cz_text_secondary" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/tvDurationWarning"
@@ -32,10 +58,127 @@
         android:layout_marginTop="6dp"
         android:background="#33EF4444"
         android:padding="8dp"
-        android:text="Peringatan: ada zona melebihi durasi video. Gunakan Offset ± jika versi video berbeda."
+        android:text="Ada zona melebihi durasi video. Gunakan Offset ± jika versi video berbeda."
         android:textColor="#FCA5A5"
-        android:textSize="12sp"
+        android:textSize="11.5sp"
         android:visibility="gone" />
+
+    <!-- Live Video Transport & Interactive Timeline Card -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_chip_unselected"
+        android:orientation="vertical"
+        android:paddingHorizontal="10dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="8dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvLivePos"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="46dp"
+                android:text="00:00"
+                android:textColor="@color/cz_primary"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <com.czplayer.ui.player.SkipMarkerSeekBar
+                android:id="@+id/editorSeekBar"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/tvLiveDur"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:minWidth="46dp"
+                android:text="00:00"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnStepBack5"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="-5s"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+
+            <Button
+                android:id="@+id/btnStepBack1"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="-1s"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+
+            <ImageButton
+                android:id="@+id/btnEditorPlayPause"
+                android:layout_width="40dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Putar atau Jeda"
+                android:src="@drawable/ic_play"
+                app:tint="@color/cz_text_primary" />
+
+            <Button
+                android:id="@+id/btnStepFwd1"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="+1s"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+
+            <Button
+                android:id="@+id/btnStepFwd5"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="+5s"
+                android:textColor="@color/cz_text_secondary"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+    </LinearLayout>
 
     <androidx.core.widget.NestedScrollView
         android:layout_width="match_parent"
@@ -49,30 +192,128 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
+            <!-- 1-Tap Action Selector Pills -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/pillActionSkip"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_chip_selected"
+                    android:gravity="center"
+                    android:text="SKIP"
+                    android:textColor="@color/cz_marker_skip"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pillActionMute"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_chip_unselected"
+                    android:gravity="center"
+                    android:text="MUTE"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pillActionBlur"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_chip_unselected"
+                    android:gravity="center"
+                    android:text="BLUR"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Quick Label Chips + Custom Note Input -->
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/quickLabelContainer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <EditText
+                android:id="@+id/etZoneLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_chip_unselected"
+                android:hint="Catatan segmen (opsional, mis. Intro)"
+                android:imeOptions="actionDone"
+                android:importantForAutofill="no"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="9dp"
+                android:textColor="@color/cz_text_primary"
+                android:textColorHint="@color/cz_text_secondary"
+                android:textSize="12.5sp" />
+
+            <!-- Mark Start / End Row -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnMarkStart"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="4dp"
                     android:layout_weight="1"
-                    android:text="Tandai Awal" />
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="Tandai Awal"
+                    android:textSize="12sp" />
+
+                <ImageButton
+                    android:id="@+id/btnClearStart"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Batal Awal"
+                    android:src="@drawable/ic_close"
+                    android:visibility="gone"
+                    app:tint="@color/cz_text_secondary" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnMarkEnd"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="2dp"
                     android:layout_weight="1"
-                    android:text="Tandai Akhir" />
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="Tandai Akhir"
+                    android:textSize="12sp"
+                    app:backgroundTint="#293B9EFF" />
             </LinearLayout>
 
+            <!-- 1-Tap Quick Duration Builder -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -80,26 +321,64 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnActionType"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
+                <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Aksi: SKIP" />
+                    android:layout_marginEnd="6dp"
+                    android:text="Cepat:"
+                    android:textColor="@color/cz_text_secondary"
+                    android:textSize="11.5sp" />
 
-                <EditText
-                    android:id="@+id/etZoneLabel"
+                <Button
+                    android:id="@+id/btnQuick5s"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
                     android:layout_weight="1"
-                    android:hint="Catatan segmen (opsional)"
-                    android:imeOptions="actionDone"
-                    android:inputType="text"
-                    android:maxLines="1"
-                    android:textColor="@color/cz_text_primary"
-                    android:textColorHint="@color/cz_text_secondary"
-                    android:textSize="13sp" />
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+5d"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnQuick10s"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+10d"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnQuick15s"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+15d"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnQuick30s"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="32dp"
+                    android:layout_weight="1"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+30d"
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <TextView
@@ -108,7 +387,7 @@
                 android:layout_height="wrap_content"
                 android:gravity="center"
                 android:paddingVertical="18dp"
-                android:text="Belum ada zona skip. Tekan 'Tandai Awal' lalu 'Tandai Akhir' saat memutar video."
+                android:text="Belum ada zona. Tekan +10d atau 'Tandai Awal' → 'Tandai Akhir'."
                 android:textColor="@color/cz_text_secondary"
                 android:textSize="12sp"
                 android:visibility="gone" />
@@ -122,27 +401,34 @@
         </LinearLayout>
     </androidx.core.widget.NestedScrollView>
 
-    <!-- Sticky Footer selalu terlihat di Portrait & Landscape -->
+    <!-- Sticky Footer -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
+        android:gravity="center_vertical"
         android:orientation="horizontal">
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnGlobalShift"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Offset ±" />
+            android:layout_height="40dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Offset ±"
+            android:textSize="12sp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnExportPbf"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="40dp"
             android:layout_marginStart="6dp"
-            android:text="Export" />
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Export"
+            android:textSize="12sp" />
 
         <View
             android:layout_width="0dp"
@@ -152,8 +438,13 @@
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnSavePbf"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="40dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
             android:text="Simpan .pbf"
+            android:textColor="@android:color/black"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
             app:backgroundTint="@color/cz_primary" />
     </LinearLayout>
 </LinearLayout>
